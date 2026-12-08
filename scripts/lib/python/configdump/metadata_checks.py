@@ -1,0 +1,3901 @@
+#!/usr/bin/env python3
+import argparse
+import re
+import shutil
+import sys
+import uuid
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+
+# Элементы стиля платформы (style:…) — не требуют StyleItem в метаданных конфигурации.
+PLATFORM_BUILTIN_STYLE_ITEMS = frozenset(
+    {
+        "SpecialTextColor",
+        "SpecialBackColor",
+        "SpecialBorderColor",
+        "SpecialBackgroundColor",
+        "BorderColor",
+        "FormBackColor",
+        "ButtonBackColor",
+        "FormTextColor",
+        "NegativeTextColor",
+        "PositiveTextColor",
+        "TextColor",
+        "HyperlinkColor",
+        "ToolTipBackColor",
+        "ToolTipTextColor",
+        "FieldSelectionBackColor",
+        "FieldBackColor",
+        "FieldTextColor",
+    }
+)
+
+CFG_PREFIX_TO_TAG = {
+    "DocumentRef": "Document",
+    "CatalogRef": "Catalog",
+    "EnumRef": "Enum",
+    "ChartOfCharacteristicTypesRef": "ChartOfCharacteristicTypes",
+    "ChartOfAccountsRef": "ChartOfAccounts",
+    "ChartOfCalculationTypesRef": "ChartOfCalculationTypes",
+    "ExchangePlanRef": "ExchangePlan",
+    "BusinessProcessRef": "BusinessProcess",
+    "TaskRef": "Task",
+    "Characteristic": "ChartOfCharacteristicTypes",
+    "DocumentJournalRef": "DocumentJournal",
+    "DataProcessorObject": "DataProcessor",
+    "ReportObject": "Report",
+    "CatalogObject": "Catalog",
+    "DocumentObject": "Document",
+}
+
+# Корневые типы для ссылок вида Type.Имя[.хвост] в MDObjectRef (как в ChildObjects)
+_MD_OBJECT_ROOT_TAGS = frozenset(
+    {
+        "AccountingRegister",
+        "AccumulationRegister",
+        "BusinessProcess",
+        "CalculationRegister",
+        "Catalog",
+        "ChartOfAccounts",
+        "ChartOfCalculationTypes",
+        "ChartOfCharacteristicTypes",
+        "CommandGroup",
+        "CommonAttribute",
+        "CommonCommand",
+        "CommonForm",
+        "CommonModule",
+        "CommonPicture",
+        "CommonTemplate",
+        "Constant",
+        "DataProcessor",
+        "DefinedType",
+        "DocumentJournal",
+        "DocumentNumerator",
+        "Document",
+        "Enum",
+        "EventSubscription",
+        "ExchangePlan",
+        "FilterCriterion",
+        "FunctionalOption",
+        "FunctionalOptionsParameter",
+        "HTTPService",
+        "InformationRegister",
+        "IntegrationService",
+        "Language",
+        "Report",
+        "Role",
+        "ScheduledJob",
+        "Sequence",
+        "SessionParameter",
+        "SettingsStorage",
+        "StyleItem",
+        "Subsystem",
+        "Task",
+        "WebService",
+        "WSReference",
+        "XDTOPackage",
+    }
+)
+
+
+def _pair_from_md_object_ref(val: str) -> tuple[str, str] | None:
+    """Первый сегмент типа и имя объекта (до следующей точки), как в Split-LeadingMdTypeAndName."""
+    q = val.strip()
+    if "." not in q:
+        return None
+    tag, tail = q.split(".", 1)
+    if tag not in _MD_OBJECT_ROOT_TAGS or not tail:
+        return None
+    idx = tail.find(".")
+    name = tail[:idx] if idx >= 0 else tail
+    name = name.strip()
+    if not name:
+        return None
+    return tag, name
+
+
+QUERY_PREFIX_TO_TAG = {
+    "Документ": "Document",
+    "Document": "Document",
+    "Справочник": "Catalog",
+    "Catalog": "Catalog",
+    "Перечисление": "Enum",
+    "Enum": "Enum",
+    "ПланВидовХарактеристик": "ChartOfCharacteristicTypes",
+    "ChartOfCharacteristicTypes": "ChartOfCharacteristicTypes",
+    "ПланСчетов": "ChartOfAccounts",
+    "ChartOfAccounts": "ChartOfAccounts",
+    "ПланВидовРасчета": "ChartOfCalculationTypes",
+    "ChartOfCalculationTypes": "ChartOfCalculationTypes",
+    "ПланОбмена": "ExchangePlan",
+    "ExchangePlan": "ExchangePlan",
+    "БизнесПроцесс": "BusinessProcess",
+    "BusinessProcess": "BusinessProcess",
+    "Задача": "Task",
+    "Task": "Task",
+    "ЖурналДокументов": "DocumentJournal",
+    "DocumentJournal": "DocumentJournal",
+    "РегистрСведений": "InformationRegister",
+    "InformationRegister": "InformationRegister",
+    "РегистрНакопления": "AccumulationRegister",
+    "AccumulationRegister": "AccumulationRegister",
+    "РегистрБухгалтерии": "AccountingRegister",
+    "AccountingRegister": "AccountingRegister",
+    "РегистрРасчета": "CalculationRegister",
+    "CalculationRegister": "CalculationRegister",
+}
+
+
+def ns_local(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def get_child_keys(dump_root: Path) -> set[str]:
+    cfg = dump_root / "Configuration.xml"
+    if not cfg.exists():
+        return set()
+    try:
+        tree = ET.parse(cfg)
+    except ET.ParseError:
+        return set()
+    root = tree.getroot()
+    if ns_local(root.tag) != "MetaDataObject":
+        return set()
+    conf = next((n for n in list(root) if ns_local(n.tag) == "Configuration"), None)
+    if conf is None:
+        return set()
+    child_objects = next((n for n in list(conf) if ns_local(n.tag) == "ChildObjects"), None)
+    if child_objects is None:
+        return set()
+    out = set()
+    for n in list(child_objects):
+        name = (n.text or "").strip()
+        if name:
+            out.add(f"{ns_local(n.tag)}.{name}")
+    return out
+
+
+def collect_missing_dependencies(dump_root: Path, child_keys: set[str]) -> list[str]:
+    missing = set()
+    # cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config,
+    # которым платформа пишет типы в части выгрузок (напр. d5p1:EnumRef.Имя).
+    rx_cfg = re.compile(r"(?:cfg|d\d+p\d+):(\w+)\.(\w+)")
+    rx_ref = re.compile(r"<xr:Ref>\s*([^<]+?)\s*</xr:Ref>")
+    q_prefixes = "|".join(re.escape(k) for k in QUERY_PREFIX_TO_TAG.keys())
+    rx_query = re.compile(rf"(?<![\w])({q_prefixes})\.([\wА-Яа-я]+)") if q_prefixes else None
+
+    for xml_file in dump_root.rglob("*.xml"):
+        if xml_file.name == "Configuration.xml" and xml_file.parent == dump_root:
+            continue
+        text = xml_file.read_text(encoding="utf-8", errors="ignore")
+
+        for m in rx_cfg.finditer(text):
+            prefix, obj_name = m.group(1), m.group(2)
+            tag = CFG_PREFIX_TO_TAG.get(prefix)
+            if not tag:
+                continue
+            key = f"{tag}.{obj_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (cfg)")
+
+        for m in rx_ref.finditer(text):
+            v = m.group(1).strip()
+            if "." not in v:
+                continue
+            tag, obj_name = v.split(".", 1)
+            if tag == "StdPicture" or not obj_name:
+                continue
+            key = f"{tag}.{obj_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (xr:Ref)")
+
+        for pat in (
+            r'xsi:type="xr:MDObjectRef">\s*([^<]+?)\s*<',
+            r'<xr:Item[^>]*xsi:type="xr:MDObjectRef"[^>]*>\s*([^<]+?)\s*</xr:Item>',
+        ):
+            for m in re.finditer(pat, text):
+                pair = _pair_from_md_object_ref(m.group(1))
+                if not pair:
+                    continue
+                tag, obj_name = pair
+                key = f"{tag}.{obj_name}"
+                if key not in child_keys:
+                    missing.add(f"{xml_file} -> {key} (MDObjectRef)")
+
+        if rx_query:
+            for m in rx_query.finditer(text):
+                qp, obj_name = m.group(1), m.group(2)
+                tag = QUERY_PREFIX_TO_TAG.get(qp)
+                if not tag:
+                    continue
+                key = f"{tag}.{obj_name}"
+                if key not in child_keys:
+                    missing.add(f"{xml_file} -> {key} (QueryText)")
+
+        # Цветовые ссылки style:Имя → StyleItem (не любой style:, чтобы не требовать заглушки для шрифтов)
+        _style_color_el = r"<(?:BackColor|TextColor|TitleTextColor|BorderColor|LineColor|HyperlinkColor)>style:([^<]+)</"
+        for m in re.finditer(_style_color_el, text):
+            si_name = (m.group(1) or "").strip()
+            if not si_name:
+                continue
+            if si_name in PLATFORM_BUILTIN_STYLE_ITEMS:
+                continue
+            key = f"StyleItem.{si_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (style:color)")
+        for m in re.finditer(r'xsi:type="v8ui:Color">style:([^<]+)<', text):
+            si_name = (m.group(1) or "").strip()
+            if not si_name:
+                continue
+            if si_name in PLATFORM_BUILTIN_STYLE_ITEMS:
+                continue
+            key = f"StyleItem.{si_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (style:color)")
+
+        # Зависимости форм: <Item>FunctionalOption.Имя</Item>
+        for m in re.finditer(r"<Item>\s*FunctionalOption\.([^<]+?)\s*</Item>", text):
+            obj_name = (m.group(1) or "").strip()
+            if not obj_name or "." in obj_name:
+                continue
+            key = f"FunctionalOption.{obj_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (form Item)")
+
+        # Команда «По значению» у регистра — в фрагменте чаще всего не хватает самого регистра
+        for m in re.finditer(
+            r"<Command>\s*(InformationRegister|AccumulationRegister|AccountingRegister|CalculationRegister)"
+            r"\.([^.]+)\.StandardCommand\.OpenByValue\.([^.]+)\s*</Command>",
+            text,
+        ):
+            reg_tag, reg_name = m.group(1), m.group(2).strip()
+            if not reg_name:
+                continue
+            rk = f"{reg_tag}.{reg_name}"
+            if rk not in child_keys:
+                missing.add(f"{xml_file} -> {rk} (OpenByValue)")
+
+        # Кнопки / командная панель: CommonCommand.*, Document.*.StandardCommand.*, CommonPicture.* и т.д.
+        # Не КД: Form.Command.*, Form.StandardCommand.*, Form.Item.* (см. Expand-MetadataReferencesInText в Normalize).
+        for m in re.finditer(r"<CommandName>\s*([^<]+?)\s*</CommandName>", text):
+            v = (m.group(1) or "").strip()
+            if not v or v == "0":
+                continue
+            if v.startswith("Form.Command."):
+                continue
+            if v.startswith("Form.StandardCommand."):
+                continue
+            if v.startswith("Form.Item."):
+                continue
+            if re.match(r"^\d+(:[0-9a-fA-F-]+)?$", v):
+                continue
+            pair = _pair_from_md_object_ref(v)
+            if not pair:
+                continue
+            tag, obj_name = pair
+            key = f"{tag}.{obj_name}"
+            if key not in child_keys:
+                missing.add(f"{xml_file} -> {key} (CommandName)")
+
+    return sorted(missing)
+
+
+def missing_metadata_pairs(
+    dump_root: Path,
+    merge_child_keys_from: Path | None = None,
+) -> set[tuple[str, str]]:
+    """Пары (тип метаданных, имя) без дубликата в Configuration.xml — для подтягивания из git.
+
+    merge_child_keys_from: для расширения — корень основной выгрузки (рядом с папкой расширения);
+    объекты, объявленные там, считаются доступными при загрузке расширения поверх основной КФ.
+    """
+    ck = get_child_keys(dump_root)
+    if merge_child_keys_from is not None and merge_child_keys_from.is_dir():
+        ck = ck | get_child_keys(merge_child_keys_from)
+    out: set[tuple[str, str]] = set()
+    for line in collect_missing_dependencies(dump_root, ck):
+        if " -> " not in line:
+            continue
+        rest = line.split(" -> ", 1)[1]
+        if " (" not in rest:
+            continue
+        key = rest.rsplit(" (", 1)[0].strip()
+        if "." not in key:
+            continue
+        tag, name = key.split(".", 1)
+        out.add((tag, name))
+    return out
+
+
+def child_objects_warnings(dump_root: Path) -> list[str]:
+    warnings = []
+    for folder in ("DataProcessors", "Reports", "Catalogs", "Documents"):
+        base = dump_root / folder
+        if not base.exists():
+            continue
+        for obj_xml in base.glob("*.xml"):
+            obj_name = obj_xml.stem
+            forms_dir = base / obj_name / "Forms"
+            if not forms_dir.exists():
+                continue
+            forms_in_files = {p.stem for p in forms_dir.glob("*.xml")}
+            forms_in_child = set()
+            try:
+                tree = ET.parse(obj_xml)
+            except ET.ParseError:
+                warnings.append(f"Не удалось прочитать XML: {obj_xml}")
+                continue
+            root = tree.getroot()
+            type_node = next((n for n in list(root) if isinstance(n.tag, str)), None)
+            if type_node is None:
+                continue
+            child_objects = next((n for n in list(type_node) if ns_local(n.tag) == "ChildObjects"), None)
+            if child_objects is None:
+                child_objects = []
+            for co in child_objects:
+                if ns_local(co.tag) == "Form":
+                    nm = (co.text or "").strip()
+                    if nm:
+                        forms_in_child.add(nm)
+
+            for nm in sorted(forms_in_files - forms_in_child):
+                warnings.append(f"Файл формы есть, но не указан в ChildObjects: {folder}.{obj_name} -> Form.{nm}")
+            for nm in sorted(forms_in_child - forms_in_files):
+                warnings.append(f"Форма указана в ChildObjects, но файл отсутствует: {folder}.{obj_name} -> Form.{nm}")
+    return warnings
+
+
+_RX_SIMPLE_FORM_OR_TEMPLATE_CHILD = re.compile(
+    r"[ \t]*<(Form|Template)>([^<]+)</\1>[ \t]*\r?\n?"
+)
+_DEFAULT_FORM_PROPERTY_TAGS = (
+    "DefaultObjectForm",
+    "DefaultListForm",
+    "DefaultChoiceForm",
+    "DefaultFolderForm",
+    "DefaultRecordForm",
+    "AuxiliaryObjectForm",
+    "AuxiliaryListForm",
+    "AuxiliaryChoiceForm",
+    "AuxiliaryFolderForm",
+    "AuxiliaryRecordForm",
+)
+_DEFAULT_TEMPLATE_PROPERTY_TAGS = ("DefaultTemplate",)
+
+
+def _write_dump_xml_preserving_bom(xml_path: Path, text: str, raw0: bytes) -> None:
+    data = text.encode("utf-8")
+    if raw0.startswith(b"\xef\xbb\xbf"):
+        data = b"\xef\xbb\xbf" + data
+    xml_path.write_bytes(data)
+
+
+def _child_bundle_file_exists(obj_dir: Path, kind: str, name: str) -> bool:
+    sub = "Forms" if kind == "Form" else "Templates"
+    return (obj_dir / sub / f"{name}.xml").is_file()
+
+
+def strip_missing_form_and_template_child_objects(dump_root: Path) -> list[str]:
+    """
+    Удаляет <Form>/<Template> из ChildObjects и очищает Default*Form / DefaultTemplate,
+    если соответствующего файла в Forms/ или Templates/ нет.
+    Иначе конфигуратор падает с «Файл объекта не существует».
+    """
+    dump_root = dump_root.resolve()
+    stripped: list[str] = []
+    folders = sorted(set(MD_TAG_TO_FOLDER.values()))
+    for folder in folders:
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for obj_xml in base.glob("*.xml"):
+            obj_dir = base / obj_xml.stem
+            try:
+                raw0 = obj_xml.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "<Form>" not in text and "<Template>" not in text:
+                if not any(f"<{tag}>" in text for tag in _DEFAULT_FORM_PROPERTY_TAGS):
+                    continue
+
+            removed: list[str] = []
+
+            def _repl_child(match: re.Match[str]) -> str:
+                kind = match.group(1)
+                name = match.group(2).strip()
+                if not name or _child_bundle_file_exists(obj_dir, kind, name):
+                    return match.group(0)
+                removed.append(f"{kind}.{name}")
+                return ""
+
+            new_text = _RX_SIMPLE_FORM_OR_TEMPLATE_CHILD.sub(_repl_child, text)
+
+            for prop in _DEFAULT_FORM_PROPERTY_TAGS:
+                pattern = rf"<{prop}>([^<]+)</{prop}>"
+
+                def _repl_prop(match: re.Match[str], prop_name: str = prop) -> str:
+                    value = match.group(1).strip()
+                    if _metadata_form_file_exists(dump_root, value):
+                        return match.group(0)
+                    form_name = ""
+                    if ".Form." in value:
+                        form_name = value.rsplit(".Form.", 1)[-1].strip()
+                    if form_name and _child_bundle_file_exists(obj_dir, "Form", form_name):
+                        return match.group(0)
+                    if form_name:
+                        removed.append(f"{prop_name}.{form_name}")
+                    else:
+                        removed.append(prop_name)
+                    return f"<{prop_name}/>"
+
+                new_text = re.sub(pattern, _repl_prop, new_text)
+
+            for prop in _DEFAULT_TEMPLATE_PROPERTY_TAGS:
+                pattern = rf"<{prop}>([^<]+)</{prop}>"
+
+                def _repl_tmpl(match: re.Match[str], prop_name: str = prop) -> str:
+                    value = match.group(1).strip()
+                    tmpl_name = ""
+                    if ".Template." in value:
+                        tmpl_name = value.rsplit(".Template.", 1)[-1].strip()
+                    if tmpl_name and _child_bundle_file_exists(obj_dir, "Template", tmpl_name):
+                        return match.group(0)
+                    if tmpl_name:
+                        removed.append(f"{prop_name}.{tmpl_name}")
+                    else:
+                        removed.append(prop_name)
+                    return f"<{prop_name}/>"
+
+                new_text = re.sub(pattern, _repl_tmpl, new_text)
+
+            if new_text == text or not removed:
+                continue
+            _write_dump_xml_preserving_bom(obj_xml, new_text, raw0)
+            stripped.append(f"{folder}/{obj_xml.name}: {', '.join(removed)}")
+    return stripped
+
+
+# Каталог выгрузки для типа метаданных (как в sync_configdump.py / Normalize-ConfigurationDump.ps1)
+MD_TAG_TO_FOLDER: dict[str, str] = {
+    "AccountingRegister": "AccountingRegisters",
+    "AccumulationRegister": "AccumulationRegisters",
+    "BusinessProcess": "BusinessProcesses",
+    "CalculationRegister": "CalculationRegisters",
+    "Catalog": "Catalogs",
+    "ChartOfAccounts": "ChartsOfAccounts",
+    "ChartOfCalculationTypes": "ChartsOfCalculationTypes",
+    "ChartOfCharacteristicTypes": "ChartsOfCharacteristicTypes",
+    "CommandGroup": "CommandGroups",
+    "CommonAttribute": "CommonAttributes",
+    "CommonCommand": "CommonCommands",
+    "CommonForm": "CommonForms",
+    "CommonModule": "CommonModules",
+    "CommonPicture": "CommonPictures",
+    "CommonTemplate": "CommonTemplates",
+    "Constant": "Constants",
+    "DataProcessor": "DataProcessors",
+    "DefinedType": "DefinedTypes",
+    "DocumentJournal": "DocumentJournals",
+    "DocumentNumerator": "DocumentNumerators",
+    "Document": "Documents",
+    "Enum": "Enums",
+    "EventSubscription": "EventSubscriptions",
+    "ExchangePlan": "ExchangePlans",
+    "FilterCriterion": "FilterCriteria",
+    "FunctionalOption": "FunctionalOptions",
+    "FunctionalOptionsParameter": "FunctionalOptionsParameters",
+    "HTTPService": "HTTPServices",
+    "InformationRegister": "InformationRegisters",
+    "IntegrationService": "IntegrationServices",
+    "Language": "Languages",
+    "Report": "Reports",
+    "Role": "Roles",
+    "ScheduledJob": "ScheduledJobs",
+    "Sequence": "Sequences",
+    "SessionParameter": "SessionParameters",
+    "SettingsStorage": "SettingsStorages",
+    "StyleItem": "StyleItems",
+    "Subsystem": "Subsystems",
+    "Task": "Tasks",
+    "WebService": "WebServices",
+    "WSReference": "WSReferences",
+    "XDTOPackage": "XDTOPackages",
+}
+
+FOLDER_TO_MD_TAG: dict[str, str] = {folder: tag for tag, folder in MD_TAG_TO_FOLDER.items()}
+
+_RX_METADATA_FORM_REF = re.compile(
+    r"^("
+    + "|".join(sorted(MD_TAG_TO_FOLDER, key=len, reverse=True))
+    + r")\.([А-Яа-яЁёA-Za-z0-9_]+)\.Form\.([А-Яа-яЁёA-Za-z0-9_]+)$"
+)
+_RX_FORM_REF_ELEMENT = re.compile(
+    r"<([A-Za-z][A-Za-z0-9:]*)>(("
+    + "|".join(sorted(MD_TAG_TO_FOLDER, key=len, reverse=True))
+    + r")\.[^<]+\.Form\.[^<]+)</\1>"
+)
+
+
+def _metadata_form_file_exists(dump_root: Path, value: str) -> bool:
+    m = _RX_METADATA_FORM_REF.match(value.strip())
+    if not m:
+        return False
+    folder = MD_TAG_TO_FOLDER.get(m.group(1))
+    if not folder:
+        return False
+    return (dump_root / folder / m.group(2) / "Forms" / f"{m.group(3)}.xml").is_file()
+
+
+def _strip_journal_columns(text: str) -> str:
+    """Колонки журнала ссылаются на реквизиты зарегистрированных документов; в фрагменте их обычно нет."""
+    new_text = re.sub(r"(?s)\s*<Column\b[^>]*>.*?</Column>", "", text)
+    new_text = re.sub(r"[ \t]*<Column>[^<]+</Column>\s*\r?\n?", "", new_text)
+    return new_text
+
+
+_REGISTER_RECORD_FOLDERS = {
+    "AccumulationRegister": "AccumulationRegisters",
+    "InformationRegister": "InformationRegisters",
+    "AccountingRegister": "AccountingRegisters",
+    "CalculationRegister": "CalculationRegisters",
+}
+
+
+def _filter_document_register_records(text: str, dump_root: Path) -> str:
+    def _keep_item(match: re.Match[str]) -> str:
+        kind = match.group(1)
+        name = match.group(2)
+        folder = _REGISTER_RECORD_FOLDERS.get(kind)
+        if not folder:
+            return ""
+        if (dump_root / folder / f"{name}.xml").is_file():
+            return match.group(0)
+        return ""
+
+    new_text = re.sub(
+        r"[ \t]*<xr:Item\s[^>]*>((?:Accumulation|Information|Accounting|Calculation)Register)\.([^<]+)</xr:Item>\s*\r?\n?",
+        _keep_item,
+        text,
+    )
+    if re.search(r"<RegisterRecords>\s*</RegisterRecords>", new_text):
+        new_text = re.sub(
+            r"<RegisterRecords>\s*</RegisterRecords>",
+            "<RegisterRecords/>",
+            new_text,
+        )
+    return new_text
+
+
+def _first_command_group_ref(dump_root: Path, reference_root: Path | None) -> str:
+    cg_dir = dump_root / "CommandGroups"
+    if cg_dir.is_dir():
+        for p in sorted(cg_dir.glob("*.xml")):
+            return f"CommandGroup.{p.stem}"
+    return "FormCommandBarImportant"
+
+
+def _ensure_child_in_configuration_xml(dump_root: Path, md_tag: str, name: str) -> None:
+    cfg = dump_root / "Configuration.xml"
+    if not cfg.is_file():
+        return
+    try:
+        raw0 = cfg.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return
+    needle = f"<{md_tag}>{name}</{md_tag}>"
+    if needle in text:
+        return
+    marker = "</ChildObjects>"
+    idx = text.rfind(marker)
+    if idx < 0:
+        return
+    insert = f"\t\t\t{needle}\n\t\t"
+    new_text = text[:idx] + insert + text[idx:]
+    _write_dump_xml_preserving_bom(cfg, new_text, raw0)
+
+
+_COMMAND_GROUP_FALLBACK = "FormCommandBarImportant"
+_RX_COMMAND_ELEMENT = re.compile(r"(?s)<Command\b[^>]*>.*?</Command>")
+_RX_CATALOG_CODE_LENGTH = re.compile(r"<CodeLength>(\d+)</CodeLength>")
+_RX_CATALOG_DESCRIPTION_LENGTH = re.compile(r"<DescriptionLength>(\d+)</DescriptionLength>")
+_RX_INPUT_BY_STRING_FIELD = re.compile(r"\s*<xr:Field>([^<]+)</xr:Field>")
+_FOLDERS_WITH_INPUT_BY_STRING = (
+    "Catalogs",
+    "ChartsOfCharacteristicTypes",
+    "ChartsOfAccounts",
+    "ChartsOfCalculationTypes",
+    "ExchangePlans",
+    "BusinessProcesses",
+    "Tasks",
+)
+
+
+def _rewrite_command_groups_in_text(text: str, group_ref: str) -> str:
+    fallback = group_ref.strip() or _COMMAND_GROUP_FALLBACK
+    if fallback.startswith("CommandGroup.") and fallback.endswith("FormCommandBarImportant"):
+        fallback = _COMMAND_GROUP_FALLBACK
+
+    def _command_repl(match: re.Match[str]) -> str:
+        block = match.group(0)
+        block = re.sub(r"<Group\s*/>", f"<Group>{fallback}</Group>", block)
+        block = re.sub(r"<Group>\s*</Group>", f"<Group>{fallback}</Group>", block)
+        block = re.sub(r"<Group>[^<]*</Group>", f"<Group>{fallback}</Group>", block)
+        return block
+
+    return _RX_COMMAND_ELEMENT.sub(_command_repl, text)
+
+
+def _iter_command_host_xml(dump_root: Path):
+    yield from dump_root.rglob("Commands/*.xml")
+    for folder in MD_TAG_TO_FOLDER.values():
+        base = dump_root / folder
+        if base.is_dir():
+            yield from base.glob("*.xml")
+
+
+def _fill_empty_command_groups(dump_root: Path, group_ref: str) -> list[str]:
+    done: list[str] = []
+    fallback = group_ref.strip() or _COMMAND_GROUP_FALLBACK
+    if fallback.startswith("CommandGroup.") and "FormCommandBarImportant" in fallback:
+        fallback = _COMMAND_GROUP_FALLBACK
+    for xml_path in _iter_command_host_xml(dump_root):
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "<Command" not in text:
+            continue
+        new_text = _rewrite_command_groups_in_text(text, fallback)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"команда:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+def _is_self_closing_or_empty(text: str, tag: str) -> bool:
+    return bool(
+        re.search(rf"<{tag}\s*/>", text)
+        or re.search(rf"<{tag}>\s*</{tag}>", text)
+    )
+
+
+def strip_dangling_form_ref_elements(dump_root: Path) -> list[str]:
+    """Очищает ChoiceForm / Default*Form и т.п., если Forms/*.xml объекта нет."""
+    dump_root = dump_root.resolve()
+    stripped: list[str] = []
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() == "configdumpinfo.xml":
+            continue
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if ".Form." not in text:
+            continue
+        removed: list[str] = []
+
+        def _repl(match: re.Match[str]) -> str:
+            value = match.group(2).strip()
+            if _metadata_form_file_exists(dump_root, value):
+                return match.group(0)
+            removed.append(value)
+            return f"<{match.group(1)}/>"
+
+        new_text = _RX_FORM_REF_ELEMENT.sub(_repl, text)
+        if new_text == text or not removed:
+            continue
+        _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+        rel = xml_path.relative_to(dump_root).as_posix()
+        stripped.append(f"{rel}: {', '.join(sorted(set(removed)))}")
+    return stripped
+
+
+def _copy_object_xml_from_reference(
+    dump_xml: Path,
+    reference_root: Path,
+    folder: str,
+    name: str,
+) -> bool:
+    src = reference_root / folder / f"{name}.xml"
+    if not src.is_file():
+        return False
+    try:
+        data = src.read_bytes()
+        dump_xml.parent.mkdir(parents=True, exist_ok=True)
+        dump_xml.write_bytes(data)
+        return True
+    except OSError:
+        return False
+
+
+def _copy_object_ext_bits_from_reference(
+    dump_root: Path,
+    reference_root: Path,
+    folder: str,
+    name: str,
+    rel_paths: tuple[str, ...],
+) -> list[str]:
+    done: list[str] = []
+    src_dir = reference_root / folder / name
+    if not src_dir.is_dir():
+        return done
+    dst_dir = dump_root / folder / name
+    for rel in rel_paths:
+        src = src_dir / rel
+        if not src.is_file():
+            continue
+        dst = dst_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        done.append(f"эталон:{folder}/{name}/{rel}")
+    return done
+
+
+def _ensure_minimal_cht_attribute(xml_path: Path) -> list[str]:
+    try:
+        raw0 = xml_path.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return []
+    if re.search(r"<Attribute\b", text):
+        return []
+    attr_uuid = str(uuid.uuid4())
+    attr = (
+        f'\t\t\t<Attribute uuid="{attr_uuid}">\n'
+        "\t\t\t\t<Properties>\n"
+        "\t\t\t\t\t<Name>Значение</Name>\n"
+        "\t\t\t\t\t<Synonym/>\n"
+        "\t\t\t\t\t<Comment/>\n"
+        "\t\t\t\t\t<Type>\n"
+        "\t\t\t\t\t\t<v8:Type>xs:string</v8:Type>\n"
+        "\t\t\t\t\t</Type>\n"
+        "\t\t\t\t\t<PasswordMode>false</PasswordMode>\n"
+        "\t\t\t\t\t<Format/>\n"
+        "\t\t\t\t\t<EditFormat/>\n"
+        "\t\t\t\t\t<ToolTip/>\n"
+        "\t\t\t\t\t<MarkNegatives>false</MarkNegatives>\n"
+        "\t\t\t\t\t<Mask/>\n"
+        "\t\t\t\t\t<MultiLine>false</MultiLine>\n"
+        "\t\t\t\t\t<ExtendedEdit>false</ExtendedEdit>\n"
+        "\t\t\t\t\t<MinValue xsi:nil=\"true\"/>\n"
+        "\t\t\t\t\t<MaxValue xsi:nil=\"true\"/>\n"
+        "\t\t\t\t\t<FillFromFillingValue>false</FillFromFillingValue>\n"
+        "\t\t\t\t\t<FillValue xsi:nil=\"true\"/>\n"
+        "\t\t\t\t\t<FillChecking>DontCheck</FillChecking>\n"
+        "\t\t\t\t\t<ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems>\n"
+        "\t\t\t\t\t<ChoiceParameterLinks/>\n"
+        "\t\t\t\t\t<ChoiceParameters/>\n"
+        "\t\t\t\t\t<QuickChoice>Auto</QuickChoice>\n"
+        "\t\t\t\t\t<CreateOnInput>Auto</CreateOnInput>\n"
+        "\t\t\t\t\t<ChoiceForm/>\n"
+        "\t\t\t\t\t<LinkByType/>\n"
+        "\t\t\t\t\t<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>\n"
+        "\t\t\t\t\t<Indexing>DontIndex</Indexing>\n"
+        "\t\t\t\t\t<FullTextSearch>Use</FullTextSearch>\n"
+        "\t\t\t\t\t<DataHistory>Use</DataHistory>\n"
+        "\t\t\t\t</Properties>\n"
+        "\t\t\t</Attribute>\n"
+    )
+    if re.search(r"<ChildObjects\s*/>", text):
+        new_text = re.sub(r"<ChildObjects\s*/>", f"<ChildObjects>\n{attr}\t\t</ChildObjects>", text, count=1)
+    elif "</ChildObjects>" in text:
+        new_text = text.replace("</ChildObjects>", attr + "\t\t</ChildObjects>", 1)
+    else:
+        return []
+    if new_text == text:
+        return []
+    _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+    return [f"реквизитПВХ:{xml_path.name}"]
+
+
+def _copy_named_object_from_reference(
+    dump_root: Path,
+    reference_root: Path,
+    folder: str,
+    name: str,
+    md_tag: str,
+    extra_ext: tuple[str, ...] = (),
+) -> list[str]:
+    dst = dump_root / folder / f"{name}.xml"
+    if not _copy_object_xml_from_reference(dst, reference_root, folder, name):
+        return []
+    _ensure_child_in_configuration_xml(dump_root, md_tag, name)
+    rows = [f"эталон:{folder}/{name}.xml"]
+    if extra_ext:
+        rows.extend(
+            _copy_object_ext_bits_from_reference(
+                dump_root, reference_root, folder, name, extra_ext
+            )
+        )
+    return rows
+
+
+_RX_SUBSCRIPTION_HANDLER_MODULE = re.compile(
+    r"<Handler>\s*CommonModule\.([А-Яа-яЁёA-Za-z0-9_]+)\."
+)
+_RX_CHART_OF_ACCOUNTS_REF = re.compile(
+    r"<ChartOfAccounts>\s*ChartOfAccounts\.([^<\s]+)\s*</ChartOfAccounts>"
+)
+
+
+def repair_designer_fragment_blockers(
+    dump_root: Path,
+    reference_root: Path | None,
+) -> list[str]:
+    """
+    Добор из эталона (или удаление) того, на чём падает /LoadConfigFromFiles
+    при заглушке плана счетов / подписке без модуля / пустых ТЧ справочника.
+    """
+    dump_root = dump_root.resolve()
+    done: list[str] = []
+    ref = reference_root.resolve() if reference_root else None
+
+    ar_dir = dump_root / "AccountingRegisters"
+    if ar_dir.is_dir():
+        for ar_xml in ar_dir.glob("*.xml"):
+            try:
+                ar_text = ar_xml.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            m = _RX_CHART_OF_ACCOUNTS_REF.search(ar_text)
+            if not m:
+                continue
+            coa_name = m.group(1)
+            coa_path = dump_root / "ChartsOfAccounts" / f"{coa_name}.xml"
+            need_copy = not coa_path.is_file()
+            if coa_path.is_file():
+                try:
+                    coa_text = coa_path.read_text(encoding="utf-8-sig")
+                except OSError:
+                    continue
+                need_copy = "<AccountingFlag" not in coa_text or bool(
+                    re.search(r"<MaxExtDimensionCount>\s*0\s*</MaxExtDimensionCount>", coa_text)
+                )
+            if not need_copy:
+                continue
+            if ref is None:
+                continue
+            copied = _copy_named_object_from_reference(
+                dump_root,
+                ref,
+                "ChartsOfAccounts",
+                coa_name,
+                "ChartOfAccounts",
+                extra_ext=("Ext/Predefined.xml",),
+            )
+            done.extend(copied)
+
+    ev_dir = dump_root / "EventSubscriptions"
+    if ev_dir.is_dir():
+        for xml_path in list(ev_dir.glob("*.xml")):
+            try:
+                text = xml_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            hm = _RX_SUBSCRIPTION_HANDLER_MODULE.search(text)
+            if hm is None:
+                if _is_self_closing_or_empty(text, "Handler"):
+                    xml_path.unlink(missing_ok=True)
+                    _remove_child_from_configuration_xml(
+                        dump_root, "EventSubscription", xml_path.stem
+                    )
+                    done.append(f"удалено:EventSubscriptions/{xml_path.name}")
+                continue
+            mod_name = hm.group(1)
+            mod_xml = dump_root / "CommonModules" / f"{mod_name}.xml"
+            if mod_xml.is_file():
+                continue
+            copied: list[str] = []
+            if ref is not None:
+                copied = _copy_named_object_from_reference(
+                    dump_root,
+                    ref,
+                    "CommonModules",
+                    mod_name,
+                    "CommonModule",
+                    extra_ext=("Ext/Module.bsl",),
+                )
+            if copied:
+                done.extend(copied)
+                continue
+            xml_path.unlink(missing_ok=True)
+            _remove_child_from_configuration_xml(dump_root, "EventSubscription", xml_path.stem)
+            done.append(f"удалено:EventSubscriptions/{xml_path.name}")
+
+    if ref is not None:
+        for key in get_child_keys(dump_root):
+            if not key.startswith("SessionParameter."):
+                continue
+            name = key.split(".", 1)[1]
+            if (dump_root / "SessionParameters" / f"{name}.xml").is_file():
+                continue
+            done.extend(
+                _copy_named_object_from_reference(
+                    dump_root,
+                    ref,
+                    "SessionParameters",
+                    name,
+                    "SessionParameter",
+                )
+            )
+
+        cat_dir = dump_root / "Catalogs"
+        if cat_dir.is_dir():
+            for cat_xml in cat_dir.glob("*.xml"):
+                done.extend(
+                    _copy_object_ext_bits_from_reference(
+                        dump_root,
+                        ref,
+                        "Catalogs",
+                        cat_xml.stem,
+                        ("Ext/Predefined.xml",),
+                    )
+                )
+
+        cvt_dir = dump_root / "ChartsOfCharacteristicTypes"
+        if cvt_dir.is_dir():
+            for cvt_xml in cvt_dir.glob("*.xml"):
+                done.extend(_ensure_minimal_cht_attribute(cvt_xml))
+
+    return done
+
+
+def _remove_child_from_configuration_xml(dump_root: Path, md_tag: str, name: str) -> None:
+    cfg = dump_root / "Configuration.xml"
+    if not cfg.is_file():
+        return
+    try:
+        raw0 = cfg.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return
+    new_text = re.sub(
+        rf"[ \t]*<{md_tag}>{re.escape(name)}</{md_tag}>\s*\r?\n?",
+        "",
+        text,
+    )
+    if new_text != text:
+        _write_dump_xml_preserving_bom(cfg, new_text, raw0)
+
+
+def _is_document_stub(text: str) -> bool:
+    empty_children = bool(
+        re.search(r"<ChildObjects\s*/>", text)
+        or re.search(r"<ChildObjects>\s*</ChildObjects>", text)
+    )
+    return empty_children and "<Attribute" not in text and "<TabularSection" not in text
+
+
+def _document_text(dump_root: Path, name: str) -> str:
+    path = dump_root / "Documents" / f"{name}.xml"
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+
+
+def _first_document_name_in_dump(dump_root: Path) -> str:
+    docs = dump_root / "Documents"
+    if not docs.is_dir():
+        return ""
+    real: list[str] = []
+    stubs: list[str] = []
+    for p in sorted(docs.glob("*.xml")):
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if _is_document_stub(text):
+            stubs.append(p.stem)
+        else:
+            real.append(p.stem)
+    if real:
+        return real[0]
+    return stubs[0] if stubs else ""
+
+
+def _filter_journal_registered_documents(text: str, dump_root: Path) -> str:
+    docs_dir = dump_root / "Documents"
+
+    def _keep_item(match: re.Match[str]) -> str:
+        full = match.group(0)
+        name_m = re.search(r"Document\.([А-Яа-яЁёA-Za-z0-9_]+)", full)
+        if not name_m:
+            return ""
+        name = name_m.group(1)
+        doc_xml = docs_dir / f"{name}.xml"
+        if not doc_xml.is_file():
+            return ""
+        doc_text = _document_text(dump_root, name)
+        if not doc_text or _is_document_stub(doc_text):
+            return ""
+        return full
+
+    new_text = re.sub(
+        r"[ \t]*<xr:Item[^>]*>\s*Document\.[^<]+</xr:Item>\s*\r?\n?",
+        _keep_item,
+        text,
+    )
+    if re.search(r"<RegisteredDocuments>\s*</RegisteredDocuments>", new_text) or re.search(
+        r"<RegisteredDocuments\s*/>", new_text
+    ):
+        doc_name = _first_document_name_in_dump(dump_root)
+        if doc_name:
+            block = (
+                "<RegisteredDocuments>\n"
+                f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">Document.{doc_name}</xr:Item>\n'
+                "\t\t\t</RegisteredDocuments>"
+            )
+            new_text = re.sub(r"<RegisteredDocuments\s*/>", block, new_text)
+            new_text = re.sub(
+                r"<RegisteredDocuments>\s*</RegisteredDocuments>",
+                block,
+                new_text,
+            )
+    return new_text
+
+
+def _task_xml_is_usable(text: str) -> bool:
+    return bool(text) and "<Task" in text
+
+
+def _read_task_xml(dump_root: Path, name: str) -> str:
+    path = dump_root / "Tasks" / f"{name}.xml"
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+
+
+def _first_usable_task_name(dump_root: Path) -> str:
+    tasks = dump_root / "Tasks"
+    if not tasks.is_dir():
+        return ""
+    for p in sorted(tasks.glob("*.xml")):
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if _task_xml_is_usable(text):
+            return p.stem
+    return ""
+
+
+def _parse_bp_task_name(text: str) -> str:
+    task_m = re.search(r"<Task>([^<]+)</Task>", text)
+    if not task_m:
+        return ""
+    tm = re.search(r"Task\.([А-Яа-яЁёA-Za-z0-9_]+)", task_m.group(1))
+    return tm.group(1) if tm else ""
+
+
+def _set_bp_task_name(text: str, task_name: str) -> str:
+    new_text = re.sub(r"<Task\s*/>", f"<Task>Task.{task_name}</Task>", text)
+    return re.sub(r"<Task>[^<]*</Task>", f"<Task>Task.{task_name}</Task>", new_text)
+
+
+def _ensure_named_task(
+    dump_root: Path,
+    reference_root: Path | None,
+    task_name: str,
+    done: list[str],
+) -> bool:
+    if not task_name:
+        return False
+    return _task_xml_is_usable(_read_task_xml(dump_root, task_name))
+
+
+def _repair_business_process_task(
+    dump_root: Path,
+    xml_path: Path,
+    text: str,
+    raw0: bytes,
+    reference_root: Path | None,
+    done: list[str],
+) -> str:
+    """Оставляет задачу, на которую ссылается БП, либо первую пригодную задачу этой выгрузки."""
+    task_name = _parse_bp_task_name(text)
+    if _ensure_named_task(dump_root, reference_root, task_name, done):
+        return "ok"
+    fallback = _first_usable_task_name(dump_root)
+    if fallback:
+        new_text = _set_bp_task_name(text, fallback)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"задачаБП:{xml_path.relative_to(dump_root).as_posix()}")
+        return "ok"
+    return "missing"
+
+
+def _repair_input_by_string_text(text: str) -> str:
+    code_len = 0
+    m = _RX_CATALOG_CODE_LENGTH.search(text)
+    if m:
+        code_len = int(m.group(1))
+    desc_len = 0
+    m = _RX_CATALOG_DESCRIPTION_LENGTH.search(text)
+    if m:
+        desc_len = int(m.group(1))
+    has_code_attr = bool(re.search(r'<xr:StandardAttribute name="Code"', text))
+    has_desc_attr = bool(re.search(r'<xr:StandardAttribute name="Description"', text))
+
+    def _keep_field(match: re.Match[str]) -> str:
+        field = match.group(1).strip()
+        if field.endswith(".StandardAttribute.Code"):
+            if code_len <= 0 or not has_code_attr:
+                return ""
+        if field.endswith(".StandardAttribute.Description"):
+            if desc_len <= 0 or not has_desc_attr:
+                return ""
+        attr_m = re.search(r"\.Attribute\.([А-Яа-яЁёA-Za-z0-9_]+)$", field)
+        if attr_m and not re.search(rf"<Name>{re.escape(attr_m.group(1))}</Name>", text):
+            return ""
+        return match.group(0)
+
+    return _RX_INPUT_BY_STRING_FIELD.sub(_keep_field, text)
+
+
+def _register_keys_used_as_recorder(dump_root: Path) -> set[tuple[str, str]]:
+    used: set[tuple[str, str]] = set()
+    rx = re.compile(
+        r"((?:Accumulation|Information|Accounting|Calculation)Register)\."
+        r"([А-Яа-яЁёA-Za-z0-9_]+)"
+    )
+    docs = dump_root / "Documents"
+    if not docs.is_dir():
+        return used
+    for p in docs.glob("*.xml"):
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        block_m = re.search(r"(?s)<RegisterRecords>(.*?)</RegisterRecords>", text)
+        if not block_m:
+            continue
+        for m in rx.finditer(block_m.group(1)):
+            used.add((m.group(1), m.group(2)))
+    return used
+
+
+def _add_register_to_document_records(
+    dump_root: Path,
+    document_name: str,
+    kind: str,
+    register_name: str,
+) -> bool:
+    path = dump_root / "Documents" / f"{document_name}.xml"
+    if not path.is_file():
+        return False
+    try:
+        raw0 = path.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    ref = f"{kind}.{register_name}"
+    block_m = re.search(r"(?s)<RegisterRecords>(.*?)</RegisterRecords>", text)
+    if block_m and ref in block_m.group(1):
+        return False
+    item = f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">{ref}</xr:Item>\n'
+    if re.search(r"<RegisterRecords\s*/>", text):
+        new_text = re.sub(
+            r"<RegisterRecords\s*/>",
+            f"<RegisterRecords>\n{item}\t\t\t</RegisterRecords>",
+            text,
+            count=1,
+        )
+    elif "</RegisterRecords>" in text:
+        new_text = text.replace("</RegisterRecords>", item + "\t\t\t</RegisterRecords>", 1)
+    else:
+        return False
+    if new_text == text:
+        return False
+    if "<Posting>Deny</Posting>" in new_text:
+        new_text = new_text.replace("<Posting>Deny</Posting>", "<Posting>Allow</Posting>", 1)
+    _write_dump_xml_preserving_bom(path, new_text, raw0)
+    return True
+
+
+def _present_metadata_keys(dump_root: Path) -> set[str]:
+    present = set(get_child_keys(dump_root))
+    for tag, folder in MD_TAG_TO_FOLDER.items():
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for xml_path in base.glob("*.xml"):
+            present.add(f"{tag}.{xml_path.stem}")
+    return present
+
+
+def _cfg_type_is_present(prefix: str, name: str, present: set[str]) -> bool:
+    tag = CFG_PREFIX_TO_TAG.get(prefix)
+    if tag is None:
+        return True
+    return f"{tag}.{name}" in present
+
+
+def _md_value_is_present(value: str, present: set[str]) -> bool:
+    pair = _pair_from_md_object_ref(value.strip())
+    if pair is None:
+        return True
+    return f"{pair[0]}.{pair[1]}" in present
+
+
+def _clear_tag_if_unknown_md(text: str, tag: str, present: set[str]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        if _md_value_is_present(match.group(1), present):
+            return match.group(0)
+        return f"<{tag}/>"
+
+    return re.sub(rf"<{tag}>([^<]+)</{tag}>", _repl, text)
+
+
+def _design_time_ref_is_present(value: str, dump_root: Path, present: set[str]) -> bool:
+    raw = value.strip()
+    pair = _pair_from_md_object_ref(raw)
+    if pair is None:
+        return True
+    if f"{pair[0]}.{pair[1]}" not in present:
+        return False
+    parts = raw.split(".")
+    if len(parts) < 3:
+        return True
+    predefined_name = parts[2]
+    if predefined_name == "EmptyRef":
+        return True
+    folder = MD_TAG_TO_FOLDER.get(pair[0])
+    if not folder:
+        return True
+    pred_path = dump_root / folder / pair[1] / "Ext" / "Predefined.xml"
+    if not pred_path.is_file():
+        return False
+    try:
+        pred_text = pred_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    return f"<Name>{predefined_name}</Name>" in pred_text
+
+
+def _sanitize_unknown_refs_in_text(text: str, present: set[str], dump_root: Path) -> str:
+    def _type_repl(match: re.Match[str]) -> str:
+        if _cfg_type_is_present(match.group(1), match.group(2), present):
+            return match.group(0)
+        return "<v8:Type>xs:string</v8:Type>"
+
+    new_text = re.sub(
+        r"<v8:Type>cfg:(\w+)\.([А-Яа-яЁёA-Za-z0-9_]+)</v8:Type>",
+        _type_repl,
+        text,
+    )
+
+    def _typeset_repl(match: re.Match[str]) -> str:
+        prefix, name = match.group(1), match.group(2)
+        if _cfg_type_is_present(prefix, name, present):
+            return match.group(0)
+        return ""
+
+    new_text = re.sub(
+        r"\s*<v8:TypeSet>cfg:(\w+)\.([А-Яа-яЁёA-Za-z0-9_]+)</v8:TypeSet>",
+        _typeset_repl,
+        new_text,
+    )
+    for tag in (
+        "Addressing",
+        "MainAddressingAttribute",
+        "CurrentPerformer",
+        "AddressingDimension",
+    ):
+        new_text = _clear_tag_if_unknown_md(new_text, tag, present)
+    if (
+        re.search(r"<Addressing\s*/>", new_text)
+        or re.search(r"<Addressing>\s*</Addressing>", new_text)
+    ):
+        new_text = re.sub(
+            r"(?s)\s*<AddressingAttribute\s+uuid=\"[^\"]*\">.*?</AddressingAttribute>",
+            "",
+            new_text,
+        )
+
+    def _item_repl(match: re.Match[str]) -> str:
+        if _md_value_is_present(match.group(1), present):
+            return match.group(0)
+        return ""
+
+    new_text = re.sub(
+        r"[ \t]*<xr:Item[^>]*>\s*([^<]+)\s*</xr:Item>\s*\r?\n?",
+        _item_repl,
+        new_text,
+    )
+
+    def _fill_value_repl(match: re.Match[str]) -> str:
+        if _design_time_ref_is_present(match.group(1), dump_root, present):
+            return match.group(0)
+        return '<FillValue xsi:nil="true"/>'
+
+    new_text = re.sub(
+        r"<FillValue\s+xsi:type=\"xr:DesignTimeRef\">([^<]+)</FillValue>",
+        _fill_value_repl,
+        new_text,
+    )
+    return new_text
+
+
+def _sanitize_unknown_refs_in_dump(dump_root: Path) -> list[str]:
+    present = _present_metadata_keys(dump_root)
+    done: list[str] = []
+    skip_names = frozenset({"configuration.xml", "configdumpinfo.xml"})
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() in skip_names:
+            continue
+        parts = {p.lower() for p in xml_path.parts}
+        if "forms" in parts or "templates" in parts:
+            continue
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text = _sanitize_unknown_refs_in_text(text, present, dump_root)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"неизвестныеСсылки:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+_RX_INTERFACE_COMMAND_REF = re.compile(
+    r"^("
+    + "|".join(sorted(MD_TAG_TO_FOLDER, key=len, reverse=True))
+    + r")\.([А-Яа-яЁёA-Za-z0-9_]+)\.(StandardCommand|Command)\.([А-Яа-яЁёA-Za-z0-9_]+)$"
+)
+_RX_COMMAND_INTERFACE_BLOCK = re.compile(
+    r"[ \t]*<Command name=\"([^\"]+)\">.*?</Command>\s*\r?\n?",
+    re.DOTALL,
+)
+
+
+def _object_has_child_command(dump_root: Path, tag: str, name: str, command_name: str) -> bool:
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return False
+    if (dump_root / folder / name / "Commands" / f"{command_name}.xml").is_file():
+        return True
+    obj_xml = dump_root / folder / f"{name}.xml"
+    if not obj_xml.is_file():
+        return False
+    try:
+        text = obj_xml.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    return bool(
+        re.search(
+            rf"<Command\b[^>]*>\s*<Properties>\s*<Name>{re.escape(command_name)}</Name>",
+            text,
+        )
+    )
+
+
+def _standard_command_available(dump_root: Path, tag: str, name: str) -> bool:
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return False
+    obj_xml = dump_root / folder / f"{name}.xml"
+    if not obj_xml.is_file():
+        return False
+    try:
+        text = obj_xml.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    if "<UseStandardCommands>false</UseStandardCommands>" in text:
+        return False
+    if tag == "CommonForm":
+        return (dump_root / folder / name / "Ext" / "Form.xml").is_file()
+    return True
+
+
+def _interface_command_is_available(dump_root: Path, command_ref: str) -> bool:
+    m = _RX_INTERFACE_COMMAND_REF.match(command_ref.strip())
+    if m is None:
+        return True
+    tag, name, kind, command_name = m.group(1), m.group(2), m.group(3), m.group(4)
+    if kind == "StandardCommand":
+        return _standard_command_available(dump_root, tag, name)
+    return _object_has_child_command(dump_root, tag, name, command_name)
+
+
+def _command_group_exists(dump_root: Path, value: str) -> bool:
+    raw = value.strip()
+    if not raw.startswith("CommandGroup."):
+        return True
+    name = raw.split(".", 1)[1]
+    return (dump_root / "CommandGroups" / f"{name}.xml").is_file()
+
+
+def _ensure_referenced_command_groups(
+    dump_root: Path,
+    reference_root: Path | None,
+) -> list[str]:
+    done: list[str] = []
+    names: set[str] = set()
+    for xml_path in dump_root.rglob("CommandInterface.xml"):
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        names.update(re.findall(r"CommandGroup\.([А-Яа-яЁёA-Za-z0-9_]+)", text))
+    if reference_root is None:
+        return done
+    for name in sorted(names):
+        if (dump_root / "CommandGroups" / f"{name}.xml").is_file():
+            continue
+        copied = _copy_named_object_from_reference(
+            dump_root, reference_root, "CommandGroups", name, "CommandGroup"
+        )
+        if copied:
+            done.extend(copied)
+    return done
+
+
+def _strip_unavailable_command_interface(dump_root: Path) -> list[str]:
+    done: list[str] = []
+    for xml_path in dump_root.rglob("CommandInterface.xml"):
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        def _cmd_repl(match: re.Match[str]) -> str:
+            if _interface_command_is_available(dump_root, match.group(1)):
+                return match.group(0)
+            return ""
+
+        new_text = _RX_COMMAND_INTERFACE_BLOCK.sub(_cmd_repl, text)
+
+        def _group_line_repl(match: re.Match[str]) -> str:
+            if _command_group_exists(dump_root, match.group(1)):
+                return match.group(0)
+            return ""
+
+        new_text = re.sub(
+            r"[ \t]*<Group>(CommandGroup\.[^<]+)</Group>\s*\r?\n?",
+            _group_line_repl,
+            new_text,
+        )
+        new_text = re.sub(
+            r"<CommandGroup>(CommandGroup\.[^<]+)</CommandGroup>",
+            lambda m: m.group(0)
+            if _command_group_exists(dump_root, m.group(1))
+            else "<CommandGroup>FormCommandBarImportant</CommandGroup>",
+            new_text,
+        )
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"командыИнтерфейса:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+_RX_CHT_PREDEFINED_REF = re.compile(
+    r"ChartOfCharacteristicTypes\.([А-Яа-яЁёA-Za-z0-9_]+)\.([А-Яа-яЁёA-Za-z0-9_]+)"
+)
+_CHT_PREDEFINED_CHILD_TOKENS = frozenset(
+    {
+        "Attribute",
+        "TabularSection",
+        "Form",
+        "Command",
+        "Template",
+        "StandardCommand",
+        "AccountingFlag",
+        "ExtDimensionAccountingFlag",
+        "ExtDimensionType",
+    }
+)
+_RX_EXT_DIMENSION_TYPE_BLOCK = re.compile(
+    r"[ \t]*<ExtDimensionType name=\"([^\"]+)\">.*?</ExtDimensionType>\s*\r?\n?",
+    re.DOTALL,
+)
+
+
+_CHT_PREDEFINED_STRING_TYPE = "<v8:Type>xs:string</v8:Type>"
+
+
+def _ensure_xs_string_in_cht_plan_type(cht_text: str) -> str:
+    props_m = re.search(r"<Properties>(.*?)</Properties>", cht_text, re.DOTALL)
+    if props_m is None:
+        return cht_text
+    props = props_m.group(1)
+    type_m = re.search(r"<Type>(.*?)</Type>", props, re.DOTALL)
+    if type_m is None:
+        return cht_text
+    inner = type_m.group(1)
+    if "xs:string" in inner:
+        return cht_text
+    new_inner = inner.rstrip() + "\n\t\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t\t"
+    new_props = props[: type_m.start()] + "<Type>" + new_inner + "</Type>" + props[type_m.end() :]
+    return cht_text[: props_m.start(1)] + new_props + cht_text[props_m.end(1) :]
+
+
+def _collect_cht_predefined_ref_names(dump_root: Path) -> dict[str, set[str]]:
+    needed: dict[str, set[str]] = {}
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() in {"configuration.xml", "configdumpinfo.xml"}:
+            continue
+        parts_lower = [p.lower() for p in xml_path.parts]
+        if "chartsofcharacteristictypes" in parts_lower and xml_path.name.lower() == "predefined.xml":
+            continue
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if "ChartOfCharacteristicTypes." not in text:
+            continue
+        for cht_name, item_name in _RX_CHT_PREDEFINED_REF.findall(text):
+            if item_name in _CHT_PREDEFINED_CHILD_TOKENS:
+                continue
+            needed.setdefault(cht_name, set()).add(item_name)
+    return needed
+
+
+def _write_minimal_cht_predefined(pred_path: Path, item_names: set[str], type_inner: str) -> None:
+    items: list[str] = []
+    for name in sorted(item_names):
+        items.append(
+            "\t<Item id=\"" + str(uuid.uuid4()) + "\">\n"
+            f"\t\t<Name>{name}</Name>\n"
+            "\t\t<Code/>\n"
+            f"\t\t<Description>{name}</Description>\n"
+            f"\t\t<Type>\n\t\t\t{type_inner}\n\t\t</Type>\n"
+            "\t\t<IsFolder>false</IsFolder>\n"
+            "\t</Item>"
+        )
+    text = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<PredefinedData xmlns="http://v8.1c.ru/8.3/xcf/predef" '
+        'xmlns:v8="http://v8.1c.ru/8.1/data/core" '
+        'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
+        'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:type="PlanOfCharacteristicKindPredefinedItems" version="2.20">\n'
+        + "\n".join(items)
+        + "\n</PredefinedData>\n"
+    )
+    pred_path.parent.mkdir(parents=True, exist_ok=True)
+    pred_path.write_text(text, encoding="utf-8")
+
+
+def _align_cht_predefined_with_plan_type(
+    dump_root: Path,
+    reference_root: Path | None,
+) -> list[str]:
+    """
+    Эталонный Predefined на полном Type плана падает: конфигуратор отбрасывает
+    часть cfg:* и сравнивает уже суженный Type с элементами.
+    Predefined нужен только если на ChartOfCharacteristicTypes.X.Имя есть ссылка
+    (план счетов и т.п.). Тип элементов — xs:string, в Type плана тоже добавляется
+    xs:string, чтобы элемент был подмножеством.
+    """
+    done: list[str] = []
+    cht_dir = dump_root / "ChartsOfCharacteristicTypes"
+    if not cht_dir.is_dir():
+        return done
+    needed = _collect_cht_predefined_ref_names(dump_root)
+    string_type_block = f"<Type>\n\t\t\t{_CHT_PREDEFINED_STRING_TYPE}\n\t\t</Type>"
+    for xml_path in cht_dir.glob("*.xml"):
+        pred = cht_dir / xml_path.stem / "Ext" / "Predefined.xml"
+        if xml_path.stem not in needed:
+            if pred.is_file():
+                pred.unlink()
+                done.append(f"предопрПВХ:{pred.relative_to(dump_root).as_posix()}")
+            continue
+        try:
+            raw_cht = xml_path.read_bytes()
+            cht_text = raw_cht.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_cht = _ensure_xs_string_in_cht_plan_type(cht_text)
+        if new_cht != cht_text:
+            _write_dump_xml_preserving_bom(xml_path, new_cht, raw_cht)
+            done.append(f"типПВХстрока:{xml_path.name}")
+        if not pred.is_file() and reference_root is not None:
+            done.extend(
+                _copy_object_ext_bits_from_reference(
+                    dump_root,
+                    reference_root,
+                    "ChartsOfCharacteristicTypes",
+                    xml_path.stem,
+                    ("Ext/Predefined.xml",),
+                )
+            )
+        if not pred.is_file():
+            _write_minimal_cht_predefined(pred, needed[xml_path.stem], _CHT_PREDEFINED_STRING_TYPE)
+            done.append(f"предопрПВХсозд:{pred.relative_to(dump_root).as_posix()}")
+            continue
+        try:
+            raw0 = pred.read_bytes()
+            pred_text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text = re.sub(r"(?s)<Type>.*?</Type>", string_type_block, pred_text)
+        if new_text != pred_text:
+            _write_dump_xml_preserving_bom(pred, new_text, raw0)
+            done.append(f"предопрПВХтип:{pred.relative_to(dump_root).as_posix()}")
+    return done
+
+
+def _strip_unavailable_ext_dimension_types(dump_root: Path) -> list[str]:
+    done: list[str] = []
+    present = _present_metadata_keys(dump_root)
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() in {"configuration.xml", "configdumpinfo.xml"}:
+            continue
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "<ExtDimensionType" not in text:
+            continue
+
+        def _repl(match: re.Match[str]) -> str:
+            if _design_time_ref_is_present(match.group(1), dump_root, present):
+                return match.group(0)
+            return ""
+
+        new_text = _RX_EXT_DIMENSION_TYPE_BLOCK.sub(_repl, text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"субконто:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+def apply_fragment_designer_load_fixes(
+    dump_root: Path,
+    reference_root: Path | None,
+) -> list[str]:
+    """
+    Добивка фрагмента под /LoadConfigFromFiles: ввод по строке без Кода,
+    группы команд, регистры без регистратора, журналы, ПВР, задачи БП.
+    """
+    dump_root = dump_root.resolve()
+    done: list[str] = []
+    ref = reference_root.resolve() if reference_root else None
+
+    for folder in _FOLDERS_WITH_INPUT_BY_STRING:
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for xml_path in base.glob("*.xml"):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "<InputByString>" not in text:
+                continue
+            new_text = _repair_input_by_string_text(text)
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"вводПоСтроке:{xml_path.relative_to(dump_root).as_posix()}")
+
+    used_registers = _register_keys_used_as_recorder(dump_root)
+    recorder_doc = _first_document_name_in_dump(dump_root)
+    ir_dir = dump_root / "InformationRegisters"
+    if ir_dir.is_dir():
+        for xml_path in ir_dir.glob("*.xml"):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "RecorderSubordinate" not in text:
+                continue
+            if ("InformationRegister", xml_path.stem) in used_registers:
+                continue
+            new_text = re.sub(
+                r"<WriteMode>[^<]+</WriteMode>",
+                "<WriteMode>Independent</WriteMode>",
+                text,
+            )
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"режимЗаписи:InformationRegisters/{xml_path.name}")
+
+    for folder, kind in (
+        ("AccumulationRegisters", "AccumulationRegister"),
+        ("AccountingRegisters", "AccountingRegister"),
+        ("CalculationRegisters", "CalculationRegister"),
+    ):
+        base = dump_root / folder
+        if not base.is_dir() or not recorder_doc:
+            continue
+        for xml_path in base.glob("*.xml"):
+            if (kind, xml_path.stem) in used_registers:
+                continue
+            if _add_register_to_document_records(dump_root, recorder_doc, kind, xml_path.stem):
+                used_registers.add((kind, xml_path.stem))
+                done.append(f"регистратор:{kind}.{xml_path.stem}->{recorder_doc}")
+
+    j_dir = dump_root / "DocumentJournals"
+    if j_dir.is_dir():
+        for xml_path in j_dir.glob("*.xml"):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            new_text = _filter_journal_registered_documents(text, dump_root)
+            new_text = _strip_journal_columns(new_text)
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"журналы:DocumentJournals/{xml_path.name}")
+
+    cvt_dir = dump_root / "ChartsOfCalculationTypes"
+    if cvt_dir.is_dir():
+        for xml_path in cvt_dir.glob("*.xml"):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            new_text = re.sub(
+                r"<DependenceOnCalculationTypes>[^<]+</DependenceOnCalculationTypes>",
+                "<DependenceOnCalculationTypes>DontUse</DependenceOnCalculationTypes>",
+                text,
+            )
+            empty_base = (
+                "<BaseCalculationTypes/>\n"
+            )
+            new_text = re.sub(r"(?s)<BaseCalculationTypes>.*?</BaseCalculationTypes>", empty_base, new_text)
+            new_text = re.sub(r"<BaseCalculationTypes\s*/>", empty_base.strip(), new_text)
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"базаПВР:ChartsOfCalculationTypes/{xml_path.name}")
+
+    bp_dir = dump_root / "BusinessProcesses"
+    if bp_dir.is_dir():
+        for xml_path in list(bp_dir.glob("*.xml")):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            status = _repair_business_process_task(
+                dump_root, xml_path, text, raw0, ref, done
+            )
+            if status == "ok":
+                continue
+            xml_path.unlink(missing_ok=True)
+            _remove_child_from_configuration_xml(dump_root, "BusinessProcess", xml_path.stem)
+            done.append(f"удалено:BusinessProcesses/{xml_path.name}")
+
+    done.extend(_sanitize_unknown_refs_in_dump(dump_root))
+    done.extend(_align_cht_predefined_with_plan_type(dump_root, ref))
+    done.extend(_strip_unavailable_ext_dimension_types(dump_root))
+    done.extend(_ensure_referenced_command_groups(dump_root, ref))
+    done.extend(_strip_unavailable_command_interface(dump_root))
+    group_ref = _first_command_group_ref(dump_root, ref)
+    done.extend(_fill_empty_command_groups(dump_root, group_ref))
+    return done
+
+
+def repair_incomplete_fragment_metadata(
+    dump_root: Path,
+    reference_root: Path | None = None,
+) -> list[str]:
+    """
+    Пустые заглушки EventSubscription / ScheduledJob / журнал / БП / ПВР
+    не проходят проверку конфигуратора. Берём XML из эталона или чиним на месте.
+    """
+    dump_root = dump_root.resolve()
+    ref = reference_root.resolve() if reference_root else None
+    done: list[str] = []
+
+    def _try_copy(folder: str, xml_path: Path) -> bool:
+        if ref is None:
+            return False
+        return _copy_object_xml_from_reference(xml_path, ref, folder, xml_path.stem)
+
+    ev_dir = dump_root / "EventSubscriptions"
+    if ev_dir.is_dir():
+        for xml_path in list(ev_dir.glob("*.xml")):
+            try:
+                text = xml_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            if not (
+                _is_self_closing_or_empty(text, "Source")
+                or _is_self_closing_or_empty(text, "Handler")
+            ):
+                continue
+            if _try_copy("EventSubscriptions", xml_path):
+                done.append(f"эталон:EventSubscriptions/{xml_path.name}")
+                continue
+            xml_path.unlink()
+            _remove_child_from_configuration_xml(dump_root, "EventSubscription", xml_path.stem)
+            done.append(f"удалено:EventSubscriptions/{xml_path.name}")
+
+    sj_dir = dump_root / "ScheduledJobs"
+    if sj_dir.is_dir():
+        for xml_path in list(sj_dir.glob("*.xml")):
+            try:
+                text = xml_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            if not _is_self_closing_or_empty(text, "MethodName"):
+                continue
+            if _try_copy("ScheduledJobs", xml_path):
+                done.append(f"эталон:ScheduledJobs/{xml_path.name}")
+                continue
+            xml_path.unlink()
+            _remove_child_from_configuration_xml(dump_root, "ScheduledJob", xml_path.stem)
+            done.append(f"удалено:ScheduledJobs/{xml_path.name}")
+
+    j_dir = dump_root / "DocumentJournals"
+    if j_dir.is_dir():
+        for xml_path in list(j_dir.glob("*.xml")):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            incomplete = _is_self_closing_or_empty(text, "RegisteredDocuments")
+            if incomplete and _try_copy("DocumentJournals", xml_path):
+                done.append(f"эталон:DocumentJournals/{xml_path.name}")
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            new_text = _filter_journal_registered_documents(text, dump_root)
+            new_text = _strip_journal_columns(new_text)
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"журналы:DocumentJournals/{xml_path.name}")
+
+    bp_dir = dump_root / "BusinessProcesses"
+    if bp_dir.is_dir():
+        for xml_path in list(bp_dir.glob("*.xml")):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if _is_self_closing_or_empty(text, "Task") and _try_copy("BusinessProcesses", xml_path):
+                done.append(f"эталон:BusinessProcesses/{xml_path.name}")
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            task_name = _parse_bp_task_name(text)
+            if task_name:
+                status = _repair_business_process_task(
+                    dump_root, xml_path, text, raw0, ref, done
+                )
+                if status == "ok":
+                    continue
+            xml_path.unlink()
+            _remove_child_from_configuration_xml(dump_root, "BusinessProcess", xml_path.stem)
+            done.append(f"удалено:BusinessProcesses/{xml_path.name}")
+
+    docs_dir = dump_root / "Documents"
+    if docs_dir.is_dir():
+        for xml_path in list(docs_dir.glob("*.xml")):
+            try:
+                raw0 = xml_path.read_bytes()
+                text = raw0.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "<RegisterRecords>" not in text:
+                continue
+            new_text = _filter_document_register_records(text, dump_root)
+            if new_text != text:
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"движения:Documents/{xml_path.name}")
+
+    group_ref = _first_command_group_ref(dump_root, ref)
+    done.extend(_fill_empty_command_groups(dump_root, group_ref))
+    done.extend(repair_designer_fragment_blockers(dump_root, ref))
+    done.extend(apply_fragment_designer_load_fixes(dump_root, ref))
+
+    return done
+
+# Реквизит формы (DynamicList) → MainTable в Ext/Form.xml
+_RX_DYNAMIC_LIST_ATTR = re.compile(
+    r'<Attribute\s+name="([^"]+)"[^>]*>(?:(?!</Attribute>).)*?'
+    r'<Settings[^>]*xsi:type\s*=\s*"DynamicList"[^>]*>(?:(?!</Settings>).)*?'
+    r"<MainTable>\s*([^<]+?)\s*</MainTable>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+# Поля DynamicList, которые никогда не являются реквизитами MainTable (свойства платформы).
+_DYNAMIC_LIST_PLATFORM_FIELDS = frozenset({"DefaultPicture"})
+
+# Псевдонимы полей запроса / DataPath → стандартные реквизиты платформы
+_QUERY_ALIAS_TO_STANDARD_ATTR: dict[str, str] = {
+    "Номер": "Number",
+    "Дата": "Date",
+    "Ссылка": "Ref",
+    "Наименование": "Description",
+    "ПометкаУдаления": "DeletionMark",
+    "Проведен": "Posted",
+    "Владелец": "Owner",
+    "Код": "Code",
+    "Родитель": "Parent",
+    "ЭтоГруппа": "IsFolder",
+    "ИмяПредопределенныхДанных": "PredefinedDataName",
+    "Предопределенный": "Predefined",
+    "Description": "Description",
+    "Ref": "Ref",
+    "Owner": "Owner",
+    "Code": "Code",
+    "Number": "Number",
+    "Date": "Date",
+    "Posted": "Posted",
+    "DeletionMark": "DeletionMark",
+    "Parent": "Parent",
+    "IsFolder": "IsFolder",
+    "PredefinedDataName": "PredefinedDataName",
+    "Predefined": "Predefined",
+}
+
+_STANDARD_ATTRS_BY_MD_TAG: dict[str, frozenset[str]] = {
+    "Catalog": frozenset(
+        {
+            "Ref",
+            "DeletionMark",
+            "IsFolder",
+            "Owner",
+            "Parent",
+            "Description",
+            "Code",
+            "Predefined",
+            "PredefinedDataName",
+        }
+    ),
+    "Document": frozenset(
+        {
+            "Ref",
+            "DeletionMark",
+            "Date",
+            "Number",
+            "Posted",
+        }
+    ),
+}
+
+_STD_ATTR_MINIMAL = """\t\t\t\t<xr:StandardAttribute name="{name}">
+\t\t\t\t\t<xr:LinkByType/>
+\t\t\t\t\t<xr:FillChecking>DontCheck</xr:FillChecking>
+\t\t\t\t\t<xr:MultiLine>false</xr:MultiLine>
+\t\t\t\t\t<xr:FillFromFillingValue>false</xr:FillFromFillingValue>
+\t\t\t\t\t<xr:CreateOnInput>Auto</xr:CreateOnInput>
+\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>
+\t\t\t\t\t<xr:MaxValue xsi:nil="true"/>
+\t\t\t\t\t<xr:ToolTip/>
+\t\t\t\t\t<xr:ExtendedEdit>false</xr:ExtendedEdit>
+\t\t\t\t\t<xr:Format/>
+\t\t\t\t\t<xr:ChoiceForm/>
+\t\t\t\t\t<xr:QuickChoice>Auto</xr:QuickChoice>
+\t\t\t\t\t<xr:ChoiceHistoryOnInput>Auto</xr:ChoiceHistoryOnInput>
+\t\t\t\t\t<xr:EditFormat/>
+\t\t\t\t\t<xr:PasswordMode>false</xr:PasswordMode>
+\t\t\t\t\t<xr:DataHistory>Use</xr:DataHistory>
+\t\t\t\t\t<xr:MarkNegatives>false</xr:MarkNegatives>
+\t\t\t\t\t<xr:MinValue xsi:nil="true"/>
+\t\t\t\t\t<xr:Synonym/>
+\t\t\t\t\t<xr:Comment/>
+\t\t\t\t\t<xr:FullTextSearch>Use</xr:FullTextSearch>
+\t\t\t\t\t<xr:ChoiceParameterLinks/>
+\t\t\t\t\t<xr:FillValue xsi:nil="true"/>
+\t\t\t\t\t<xr:Mask/>
+\t\t\t\t\t<xr:ChoiceParameters/>
+\t\t\t\t</xr:StandardAttribute>
+"""
+
+
+def collect_dynamic_list_main_table_pairs(dump_root: Path) -> set[tuple[str, str]]:
+    """Пары (тип метаданных, имя) из MainTable реквизитов DynamicList в формах фрагмента."""
+    dump_root = dump_root.resolve()
+    if not dump_root.is_dir():
+        return set()
+    pairs: set[tuple[str, str]] = set()
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in _RX_DYNAMIC_LIST_ATTR.finditer(text):
+            pair = _pair_from_md_object_ref(m.group(2).strip())
+            if pair:
+                pairs.add(pair)
+    return pairs
+
+
+_RX_DATA_PATH = re.compile(
+    r"<DataPath[^>]*>([^<]+)</DataPath>|<xr:DataPath[^>]*>([^<]+)</xr:DataPath>"
+)
+
+# Дочерние объекты метаданных, не нужные для проверки DataPath DynamicList
+_TRIM_CHILD_LOCAL_NAMES = frozenset(
+    {
+        "TabularSection",
+        "Form",
+        "Command",
+        "Template",
+        "AddressingAttribute",
+        "Characteristic",
+        "Resource",
+        "Dimension",
+        "AccountingFlag",
+        "ExtDimensionAccountingFlag",
+        "Recalculation",
+        "Column",
+        "LineNumber",
+    }
+)
+
+
+_QUERY_PREFIX_TO_MD_TAG: dict[str, str] = {
+    "РегистрСведений": "InformationRegister",
+    "РегистрНакопления": "AccumulationRegister",
+    "РегистрБухгалтерии": "AccountingRegister",
+    "РегистрРасчета": "CalculationRegister",
+    "Справочник": "Catalog",
+    "Документ": "Document",
+    "Перечисление": "Enum",
+    "ПланВидовХарактеристик": "ChartOfCharacteristicTypes",
+    "ПланСчетов": "ChartOfAccounts",
+    "InformationRegister": "InformationRegister",
+    "AccumulationRegister": "AccumulationRegister",
+    "AccountingRegister": "AccountingRegister",
+    "CalculationRegister": "CalculationRegister",
+    "Catalog": "Catalog",
+    "Document": "Document",
+    "Enum": "Enum",
+    "ChartOfCharacteristicTypes": "ChartOfCharacteristicTypes",
+    "ChartOfAccounts": "ChartOfAccounts",
+}
+
+_RX_QUERY_MD_PREFIXED = re.compile(
+    r"(РегистрСведений|РегистрНакопления|РегистрБухгалтерии|РегистрРасчета|"
+    r"Справочник|Документ|Перечисление|ПланВидовХарактеристик|ПланСчетов|"
+    r"InformationRegister|AccumulationRegister|AccountingRegister|CalculationRegister|"
+    r"Catalog|Document|Enum|ChartOfCharacteristicTypes|ChartOfAccounts)\."
+    r"([А-Яа-яA-Za-z0-9_]+)"
+)
+
+
+def _is_query_keyword_at(text: str, pos: int, keyword: str) -> bool:
+    """Ключевое слово языка запросов 1С на позиции pos (границы — не буква/цифра/_)."""
+    n = len(keyword)
+    if pos < 0 or pos + n > len(text):
+        return False
+    if text[pos : pos + n].upper() != keyword.upper():
+        return False
+    if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_"):
+        return False
+    end = pos + n
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        return False
+    return True
+
+
+def _extract_query_select_body(query_text: str) -> str:
+    """Тело списка полей после ВЫБРАТЬ … до ИЗ (верхний уровень)."""
+    text = (
+        query_text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
+    # ВЫБРАТЬ [РАЗРЕШЕННЫЕ] [РАЗЛИЧНЫЕ] ...
+    m = re.search(
+        r"(?is)\bВЫБРАТЬ\b(?:\s+РАЗРЕШЕННЫЕ)?(?:\s+РАЗЛИЧНЫЕ)?\s*",
+        text,
+    )
+    if not m:
+        m = re.search(r"(?is)\bSELECT\b(?:\s+ALLOWED)?(?:\s+DISTINCT)?\s*", text)
+    if not m:
+        return ""
+    start = m.end()
+    depth_paren = 0
+    depth_case = 0
+    i = start
+    while i < len(text):
+        if depth_paren == 0 and depth_case == 0:
+            if _is_query_keyword_at(text, i, "ИЗ") or _is_query_keyword_at(
+                text, i, "FROM"
+            ):
+                return text[start:i].strip()
+        if text[i] == "(":
+            depth_paren += 1
+            i += 1
+            continue
+        if text[i] == ")":
+            depth_paren = max(0, depth_paren - 1)
+            i += 1
+            continue
+        if _is_query_keyword_at(text, i, "ВЫБОР"):
+            depth_case += 1
+            i += len("ВЫБОР")
+            continue
+        if _is_query_keyword_at(text, i, "CASE"):
+            depth_case += 1
+            i += len("CASE")
+            continue
+        if _is_query_keyword_at(text, i, "КОНЕЦ"):
+            depth_case = max(0, depth_case - 1)
+            i += len("КОНЕЦ")
+            continue
+        if _is_query_keyword_at(text, i, "END"):
+            depth_case = max(0, depth_case - 1)
+            i += len("END")
+            continue
+        i += 1
+    return text[start:].strip()
+
+
+def _split_query_select_items(select_body: str) -> list[str]:
+    """Элементы SELECT по запятым верхнего уровня (с учётом ВЫБОР/скобок)."""
+    parts: list[str] = []
+    start = 0
+    depth_paren = 0
+    depth_case = 0
+    i = 0
+    text = select_body
+    while i < len(text):
+        if text[i] == "(":
+            depth_paren += 1
+            i += 1
+            continue
+        if text[i] == ")":
+            depth_paren = max(0, depth_paren - 1)
+            i += 1
+            continue
+        if _is_query_keyword_at(text, i, "ВЫБОР"):
+            depth_case += 1
+            i += len("ВЫБОР")
+            continue
+        if _is_query_keyword_at(text, i, "CASE"):
+            depth_case += 1
+            i += len("CASE")
+            continue
+        if _is_query_keyword_at(text, i, "КОНЕЦ"):
+            depth_case = max(0, depth_case - 1)
+            i += len("КОНЕЦ")
+            continue
+        if _is_query_keyword_at(text, i, "END"):
+            depth_case = max(0, depth_case - 1)
+            i += len("END")
+            continue
+        if text[i] == "," and depth_paren == 0 and depth_case == 0:
+            part = text[start:i].strip()
+            if part:
+                parts.append(part)
+            start = i + 1
+            i += 1
+            continue
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+_RX_SELECT_ITEM_ALIAS = re.compile(
+    r"(?is)^(.*?)\s+(?:КАК|AS)\s+([А-Яа-яA-Za-z_][А-Яа-яA-Za-z0-9_]*)\s*$",
+    re.DOTALL,
+)
+_RX_SIMPLE_QUERY_FIELD = re.compile(
+    r"^(?:([А-Яа-яA-Za-z_][А-Яа-яA-Za-z0-9_]*)\.)?"
+    r"([А-Яа-яA-Za-z_][А-Яа-яA-Za-z0-9_]*)$"
+)
+
+
+def _main_table_query_aliases(
+    query_text: str, main_object_name: str | None
+) -> set[str]:
+    """Имена таблицы в запросе для MainTable: имя объекта + КАК-псевдонимы ИЗ/JOIN."""
+    if not main_object_name:
+        return set()
+    aliases = {main_object_name}
+    text = (
+        query_text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    )
+    for m in re.finditer(
+        r"(?:Справочник|Документ|Catalog|Document)\."
+        + re.escape(main_object_name)
+        + r"(?:\.[А-Яа-яA-Za-z0-9_]+)?"
+        r"(?:\s+КАК|\s+AS)\s+([А-Яа-яA-Za-z0-9_]+)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        aliases.add(m.group(1))
+    return aliases
+
+
+def analyze_query_select_alias_map(
+    query_text: str,
+    *,
+    main_object_name: str | None = None,
+) -> dict[str, str | None]:
+    """
+    По SELECT ManualQuery: имя поля списка (alias) → реквизит MainTable или None.
+
+    None — поле вычисляемое / из другой таблицы JOIN: в метаданные MainTable не добавлять.
+    Если alias совпадает с реквизитом MainTable (Таблица.Реквизит КАК Реквизит) —
+    значение = имя реквизита.
+    Если переименование (Таблица.Реквизит КАК Псевдоним) — значение = Реквизит.
+    """
+    result: dict[str, str | None] = {}
+    main_aliases = _main_table_query_aliases(query_text, main_object_name)
+    for part in re.split(
+        r"(?is)\bОБЪЕДИНИТЬ(?:\s+ВСЕ)?\b|\bUNION(?:\s+ALL)?\b",
+        query_text,
+    ):
+        body = _extract_query_select_body(part)
+        if not body:
+            continue
+        for raw in _split_query_select_items(body):
+            item = re.sub(r"\s+", " ", raw.strip())
+            if not item:
+                continue
+            am = _RX_SELECT_ITEM_ALIAS.match(item)
+            if am:
+                expr = am.group(1).strip()
+                alias = am.group(2).strip()
+            else:
+                expr = item
+                sm0 = _RX_SIMPLE_QUERY_FIELD.match(expr)
+                if not sm0:
+                    continue
+                alias = sm0.group(2)
+            sm = _RX_SIMPLE_QUERY_FIELD.match(expr)
+            if not sm:
+                # Вычисляемое: если уже был реквизит — оставляем None (строже).
+                result[alias] = None
+                continue
+            table, field = sm.group(1), sm.group(2)
+            if main_aliases and table and table not in main_aliases:
+                result[alias] = None
+                continue
+            if alias in result and result[alias] is None:
+                continue
+            result[alias] = field
+    return result
+
+
+def resolve_dynamic_list_datapath_to_metadata_field(
+    field: str,
+    alias_map: dict[str, str | None],
+) -> str | None:
+    """
+    DataPath-поле списка → имя реквизита MainTable для добора, либо None (пропуск).
+    Пустой alias_map — автозапрос без ManualQuery: поле считается реквизитом.
+    """
+    if not field or field in _DYNAMIC_LIST_PLATFORM_FIELDS:
+        return None
+    if not alias_map:
+        return field
+    if field in alias_map:
+        return alias_map[field]
+    # DataPath часто на англ. std (Description), а SELECT — Наименование / Владелец.
+    std_target = _QUERY_ALIAS_TO_STANDARD_ATTR.get(field, field)
+    for alias, meta in alias_map.items():
+        if meta is None:
+            continue
+        if alias == field or meta == field:
+            return meta
+        if _QUERY_ALIAS_TO_STANDARD_ATTR.get(alias, alias) == std_target:
+            return meta
+        if _QUERY_ALIAS_TO_STANDARD_ATTR.get(meta, meta) == std_target:
+            return meta
+    return None
+
+
+def _fields_from_query_text_for_object(query_text: str, object_name: str) -> set[str]:
+    """Реквизиты MainTable, на которые ссылается ManualQuery (имя/псевдоним.Поле)."""
+    fields: set[str] = set()
+    for alias in _main_table_query_aliases(query_text, object_name):
+        for m in re.finditer(
+            rf"(?<![\w.]){re.escape(alias)}\.([А-Яа-яA-Za-z0-9_]+)",
+            query_text,
+        ):
+            field = m.group(1)
+            if field and field not in _DYNAMIC_LIST_PLATFORM_FIELDS:
+                fields.add(field)
+    return fields
+
+
+def collect_manual_query_metadata_pairs(dump_root: Path) -> set[tuple[str, str]]:
+    """Пары метаданных из QueryText DynamicList (регистры, перечисления и т.п.)."""
+    dump_root = dump_root.resolve()
+    pairs: set[tuple[str, str]] = set()
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for qt in re.findall(r"<QueryText>(.*?)</QueryText>", text, flags=re.DOTALL):
+            for pref, name in _RX_QUERY_MD_PREFIXED.findall(qt):
+                tag = _QUERY_PREFIX_TO_MD_TAG.get(pref)
+                if tag and name:
+                    pairs.add((tag, name))
+    return pairs
+
+
+def _query_alias_to_md_pair(query_text: str) -> dict[str, tuple[str, str]]:
+    """КАК Alias / имя объекта → (MdTag, ObjName) из ИЗ/JOIN."""
+    text = (
+        query_text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    )
+    mapping: dict[str, tuple[str, str]] = {}
+    for m in re.finditer(
+        r"(РегистрСведений|РегистрНакопления|РегистрБухгалтерии|РегистрРасчета|"
+        r"Справочник|Документ|"
+        r"InformationRegister|AccumulationRegister|AccountingRegister|CalculationRegister|"
+        r"Catalog|Document)\."
+        r"([А-Яа-яA-Za-z0-9_]+)"
+        r"(?:\.[А-Яа-яA-Za-z0-9_]+)?"
+        r"(?:\s+КАК|\s+AS)\s+([А-Яа-яA-Za-z0-9_]+)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        tag = _QUERY_PREFIX_TO_MD_TAG.get(m.group(1))
+        if not tag:
+            continue
+        name = m.group(2)
+        alias = m.group(3)
+        mapping[alias] = (tag, name)
+        mapping[name] = (tag, name)
+    return mapping
+
+
+def _lookup_field_catalog_or_document_ref(
+    obj_xml: Path, field_name: str
+) -> tuple[str, str] | None:
+    """Тип cfg:CatalogRef/DocumentRef у Dimension/Resource/Attribute с именем field_name.
+
+    Составной тип (несколько Ref) не угадываем — иначе поле с несколькими DocumentRef
+    тянет случайный Document.* и каскад нумераторов.
+    """
+    if not obj_xml.is_file():
+        return None
+    try:
+        text = obj_xml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for kind in ("Dimension", "Resource", "Attribute"):
+        for m in re.finditer(
+            rf'(?s)<{kind}\s+uuid="[^"]*">.*?</{kind}>',
+            text,
+        ):
+            block = m.group(0)
+            nm = re.search(r"<Name>([^<]+)</Name>", block)
+            if not nm or nm.group(1).strip() != field_name:
+                continue
+            refs = re.findall(
+                r"<v8:Type>cfg:(CatalogRef|DocumentRef)\.([^<]+)</v8:Type>",
+                block,
+            )
+            if len(refs) != 1:
+                return None
+            rkind, rname = refs[0]
+            tag = "Catalog" if rkind == "CatalogRef" else "Document"
+            return (tag, rname.strip())
+    return None
+
+
+def collect_query_nested_ref_field_needs(
+    forms_dump: Path,
+    metadata_dump: Path,
+    reference_root: Path,
+) -> dict[tuple[str, str], set[str]]:
+    """
+    Alias[.Ссылка].RefField.Attr в QueryText → реквизиты на типе RefField.
+    Пример: Alias.RefAttr.NestedField → Catalog.SomeCatalog.
+    """
+    forms_dump = forms_dump.resolve()
+    metadata_dump = metadata_dump.resolve()
+    reference_root = reference_root.resolve()
+    needs: dict[tuple[str, str], set[str]] = {}
+    for form_xml in forms_dump.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for qt in re.findall(r"<QueryText>(.*?)</QueryText>", text, flags=re.DOTALL):
+            aliases = _query_alias_to_md_pair(qt)
+            if not aliases:
+                continue
+            for m in re.finditer(
+                r"(?<![\w.])([А-Яа-яA-Za-z0-9_]+)\."
+                r"(?:(?:Ссылка|Ref)\.)?"
+                r"([А-Яа-яA-Za-z0-9_]+)\."
+                r"([А-Яа-яA-Za-z0-9_]+)",
+                qt,
+            ):
+                alias, mid, leaf = m.group(1), m.group(2), m.group(3)
+                pair = aliases.get(alias)
+                if not pair:
+                    continue
+                if leaf in _DYNAMIC_LIST_PLATFORM_FIELDS:
+                    continue
+                tag, name = pair
+                folder = MD_TAG_TO_FOLDER.get(tag)
+                if not folder:
+                    continue
+                obj_xml = metadata_dump / folder / f"{name}.xml"
+                if not obj_xml.is_file():
+                    obj_xml = reference_root / folder / f"{name}.xml"
+                ref_pair = _lookup_field_catalog_or_document_ref(obj_xml, mid)
+                if not ref_pair:
+                    continue
+                needs.setdefault(ref_pair, set()).add(leaf)
+    return needs
+
+
+def enrich_query_nested_ref_attributes(
+    forms_dump: Path,
+    main_dump: Path,
+    main_ref: Path,
+) -> list[str]:
+    """Добор реквизитов справочников/документов по цепочкам Alias.Ref.Attr в QueryText."""
+    needs = collect_query_nested_ref_field_needs(forms_dump, main_dump, main_ref)
+    pulled: list[str] = []
+    for (tag, name), fields in sorted(needs.items()):
+        if tag not in {"Catalog", "Document"}:
+            continue
+        folder = MD_TAG_TO_FOLDER.get(tag)
+        if not folder:
+            continue
+        dst_xml = main_dump / folder / f"{name}.xml"
+        ref_xml = main_ref / folder / f"{name}.xml"
+        if not ref_xml.is_file():
+            continue
+        if not dst_xml.is_file():
+            # Документы не создаём заглушками (нумераторы/BasedOn); только справочники.
+            if tag != "Catalog":
+                continue
+            if _write_minimized_main_table_from_reference(
+                ref_xml=ref_xml,
+                dst_xml=dst_xml,
+                needed_fields=set(fields),
+                overwrite=True,
+            ):
+                print(
+                    f"pull-dynamic-list: query-nested {tag}.{name}: "
+                    f"{', '.join(sorted(fields))}",
+                    file=sys.stderr,
+                )
+                pulled.append(f"main-query-nested:{folder}/{name}.xml")
+            continue
+        added = enrich_metadata_xml_for_dynamic_list_fields(
+            dst_xml, set(fields), [ref_xml], md_tag=tag
+        )
+        if added:
+            print(
+                f"pull-dynamic-list: query-nested + {tag}.{name}: {', '.join(added)}",
+                file=sys.stderr,
+            )
+            pulled.append(f"main-query-nested:{folder}/{name}.xml#enrich")
+    return pulled
+
+
+_RX_QUERY_DOC_TABULAR = re.compile(
+    r"(?:Документ|Document)\.([А-Яа-яA-Za-z0-9_]+)\.([А-Яа-яA-Za-z0-9_]+)"
+)
+
+
+def _reference_document_has_tabular_section(ref_xml: Path, ts_name: str) -> bool:
+    if not ref_xml.is_file():
+        return False
+    try:
+        text = ref_xml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    # Только имя самой ТЧ в Properties, не колонки внутри неё.
+    ts_names = set(
+        re.findall(
+            r"(?s)<TabularSection\s+uuid=\"[^\"]*\">\s*"
+            r"(?:<InternalInfo/>|<InternalInfo>.*?</InternalInfo>)?\s*"
+            r"<Properties>\s*<Name>([^<]+)</Name>",
+            text,
+        )
+    )
+    return ts_name in ts_names
+
+
+def collect_documents_needing_full_bundle_for_query(
+    dump_root: Path,
+    reference_root: Path,
+) -> set[str]:
+    """Имена документов, у которых в QueryText есть обращение к ТЧ — нужен полный XML из эталона."""
+    dump_root = dump_root.resolve()
+    reference_root = reference_root.resolve()
+    names: set[str] = set()
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for qt in re.findall(r"<QueryText>(.*?)</QueryText>", text, flags=re.DOTALL):
+            for doc_name, child in _RX_QUERY_DOC_TABULAR.findall(qt):
+                ref_xml = reference_root / "Documents" / f"{doc_name}.xml"
+                if _reference_document_has_tabular_section(ref_xml, child):
+                    names.add(doc_name)
+    return names
+
+
+def restore_full_metadata_object_from_reference(
+    *,
+    dump_root: Path,
+    reference_root: Path,
+    tag: str,
+    name: str,
+) -> list[str]:
+    """Копирует .xml и каталог объекта из эталона (полный bundle)."""
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return []
+    ref_xml = reference_root / folder / f"{name}.xml"
+    if not ref_xml.is_file():
+        return []
+    dst_xml = dump_root / folder / f"{name}.xml"
+    dst_dir = dump_root / folder / name
+    ref_dir = reference_root / folder / name
+    pulled: list[str] = []
+    dst_xml.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ref_xml, dst_xml)
+    pulled.append(f"{folder}/{name}.xml#full")
+    if ref_dir.is_dir():
+        if dst_dir.is_dir():
+            shutil.rmtree(dst_dir, ignore_errors=True)
+        shutil.copytree(ref_dir, dst_dir)
+        pulled.append(f"{folder}/{name}/#full-dir")
+    return pulled
+
+
+def dump_object_missing_tabular_sections_vs_reference(
+    dump_xml: Path,
+    ref_xml: Path,
+) -> bool:
+    """True, если в эталоне есть ТЧ, а в выгрузке их нет (типичная порча minimize)."""
+    if not ref_xml.is_file() or not dump_xml.is_file():
+        return False
+    try:
+        ref_t = ref_xml.read_text(encoding="utf-8", errors="replace")
+        dump_t = dump_xml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "<TabularSection" in ref_t and "<TabularSection" not in dump_t
+
+
+def collect_dynamic_list_field_needs(dump_root: Path) -> dict[tuple[str, str], set[str]]:
+    """(MdTag, ObjName) -> имена реквизитов MainTable для добора.
+
+    DataPath резолвится через SELECT ManualQuery:
+      — вычисляемые поля / поля JOIN → не добавляются;
+      — «Реквизит КАК Псевдоним» → в needs попадает Реквизит.
+    Ссылки Object.Field в тексте запроса по-прежнему дают потребности метаданных.
+    """
+    dump_root = dump_root.resolve()
+    needs: dict[tuple[str, str], set[str]] = {}
+    nested_cross_fields: set[str] = set()
+
+    # Attribute name → (MainTable pair, QueryText)
+    _rx_dl = re.compile(
+        r'<Attribute\s+name="([^"]+)"[^>]*>'
+        r"(?:(?!</Attribute>).)*?"
+        r'<Settings[^>]*xsi:type\s*=\s*"DynamicList"[^>]*>'
+        r"(.*?)"
+        r"</Settings>",
+        re.DOTALL | re.IGNORECASE,
+    )
+
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        list_info: dict[str, tuple[tuple[str, str], str]] = {}
+        for m in _rx_dl.finditer(text):
+            list_name = m.group(1)
+            settings = m.group(2)
+            mt = re.search(r"<MainTable>\s*([^<]+?)\s*</MainTable>", settings, re.I)
+            if not mt:
+                continue
+            pair = _pair_from_md_object_ref(mt.group(1).strip())
+            if not pair:
+                continue
+            qt_m = re.search(r"<QueryText>(.*?)</QueryText>", settings, re.DOTALL)
+            qt = qt_m.group(1) if qt_m else ""
+            list_info[list_name] = (pair, qt)
+        if not list_info:
+            continue
+
+        alias_maps: dict[str, dict[str, str | None]] = {}
+        for list_name, (pair, qt) in list_info.items():
+            alias_maps[list_name] = (
+                analyze_query_select_alias_map(qt, main_object_name=pair[1])
+                if qt.strip()
+                else {}
+            )
+
+        for m in _RX_DATA_PATH.finditer(text):
+            path = (m.group(1) or m.group(2) or "").strip()
+            if not path:
+                continue
+            for list_name, (pair, _qt) in list_info.items():
+                prefix = f"{list_name}."
+                if not path.startswith(prefix):
+                    continue
+                rest = path[len(prefix) :]
+                if not rest:
+                    continue
+                parts = rest.split(".")
+                field = parts[0]
+                resolved = resolve_dynamic_list_datapath_to_metadata_field(
+                    field, alias_maps.get(list_name, {})
+                )
+                if resolved:
+                    needs.setdefault(pair, set()).add(resolved)
+                if len(parts) >= 2 and field in {"Ссылка", "Ref"}:
+                    nested = parts[1]
+                    if nested and nested not in _DYNAMIC_LIST_PLATFORM_FIELDS:
+                        # Вложенный путь Список.Ссылка.X — реквизит объекта
+                        needs.setdefault(pair, set()).add(nested)
+
+        for list_name, (pair, qt) in list_info.items():
+            if not qt.strip():
+                continue
+            _tag, obj_name = pair
+            for field in _fields_from_query_text_for_object(qt, obj_name):
+                needs.setdefault(pair, set()).add(field)
+            for nm in re.finditer(
+                rf"(?<![\w.]){re.escape(obj_name)}\."
+                rf"([А-Яа-яA-Za-z0-9_]+)\.([А-Яа-яA-Za-z0-9_]+)",
+                qt,
+            ):
+                needs.setdefault(pair, set()).add(nm.group(1))
+                nested = nm.group(2)
+                if nested and nested not in _DYNAMIC_LIST_PLATFORM_FIELDS:
+                    nested_cross_fields.add(nested)
+
+    if nested_cross_fields:
+        for pair in collect_dynamic_list_main_table_pairs(dump_root):
+            if pair[0] == "Document":
+                needs.setdefault(pair, set()).update(nested_cross_fields)
+    return needs
+
+
+def pull_manual_query_objects_into_main_dump(
+    extension_dump: Path,
+    main_reference_root: Path,
+    main_dump_root: Path,
+    *,
+    skip_pairs: set[tuple[str, str]] | None = None,
+) -> list[str]:
+    """
+    Добор в основную выгрузку объектов из QueryText форм расширения
+    (перечисления, регистры сведений и т.п.) — по аналогии с добором MainTable из эталона.
+    """
+    extension_dump = extension_dump.resolve()
+    main_reference_root = main_reference_root.resolve()
+    main_dump_root = main_dump_root.resolve()
+    skip = skip_pairs or set()
+    # MainTable уже обрабатывается отдельно
+    skip |= collect_dynamic_list_main_table_pairs(extension_dump)
+    pulled: list[str] = []
+    for tag, name in sorted(collect_manual_query_metadata_pairs(extension_dump)):
+        if (tag, name) in skip:
+            continue
+        folder = MD_TAG_TO_FOLDER.get(tag)
+        if not folder:
+            continue
+        ref_xml = main_reference_root / folder / f"{name}.xml"
+        dst_xml = main_dump_root / folder / f"{name}.xml"
+        if not ref_xml.is_file():
+            continue
+        # Регистры из QueryText перезаписываем санитизированной копией (Indexing/Type).
+        if dst_xml.is_file() and tag not in {
+            "InformationRegister",
+            "AccumulationRegister",
+            "AccountingRegister",
+            "CalculationRegister",
+        }:
+            continue
+        dst_xml.parent.mkdir(parents=True, exist_ok=True)
+        if tag in {"Enum", "StyleItem", "Language", "SessionParameter"}:
+            shutil.copy2(ref_xml, dst_xml)
+        elif tag in {
+            "InformationRegister",
+            "AccumulationRegister",
+            "AccountingRegister",
+            "CalculationRegister",
+        }:
+            # Для JOIN: измерения/ресурсы без форм; DocumentRef в типах сужаем до MainTable.
+            raw = ref_xml.read_bytes()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", errors="replace")
+            for trim_tag in ("Form", "Command", "Template"):
+                text = re.sub(
+                    rf'(?s)\s*<{trim_tag}\s+uuid="[^"]*">.*?</{trim_tag}>',
+                    "",
+                    text,
+                )
+                text = re.sub(rf"\s*<{trim_tag}>[^<]*</{trim_tag}>", "", text)
+            # Убрать лишние Attribute регистра (оставляем Dimension/Resource)
+            text = re.sub(
+                r'(?s)\s*<Attribute\s+uuid="[^"]*">.*?</Attribute>',
+                "",
+                text,
+            )
+            main_docs = {
+                n
+                for t, n in collect_dynamic_list_main_table_pairs(extension_dump)
+                if t == "Document"
+            }
+
+            def _narrow_ir_type(m: re.Match[str]) -> str:
+                inner = m.group(1)
+                kept: list[str] = []
+                for tm in re.finditer(r"<v8:Type>([^<]+)</v8:Type>", inner):
+                    val = tm.group(1).strip()
+                    dm = re.match(r"cfg:DocumentRef\.([А-Яа-яA-Za-z0-9_]+)$", val)
+                    if dm and main_docs and dm.group(1) not in main_docs:
+                        continue
+                    kept.append(tm.group(0))
+                if not kept:
+                    fallback = next(iter(main_docs), None)
+                    if fallback:
+                        return (
+                            "<Type>\n\t\t\t\t\t\t"
+                            f"<v8:Type>cfg:DocumentRef.{fallback}</v8:Type>"
+                            "\n\t\t\t\t\t</Type>"
+                        )
+                    return (
+                        "<Type>\n\t\t\t\t\t\t"
+                        "<v8:Type>xs:string</v8:Type>\n\t\t\t\t\t</Type>"
+                    )
+                body = "".join(f"\n\t\t\t\t\t\t{x}" for x in kept)
+                return f"<Type>{body}\n\t\t\t\t\t</Type>"
+
+            text = re.sub(r"(?s)<Type>(.*?)</Type>", _narrow_ir_type, text)
+            # После сужения Type индексация эталона часто недопустима (модалка конфигуратора).
+            text = re.sub(
+                r"<Indexing>[^<]*</Indexing>",
+                "<Indexing>DontIndex</Indexing>",
+                text,
+            )
+            text = re.sub(
+                r"<FullTextSearch>[^<]*</FullTextSearch>",
+                "<FullTextSearch>DontUse</FullTextSearch>",
+                text,
+            )
+            data = text.encode("utf-8")
+            if not data.startswith(b"\xef\xbb\xbf"):
+                data = b"\xef\xbb\xbf" + data
+            dst_xml.write_bytes(data)
+        else:
+            # Документ/справочник из FROM/JOIN — минимальная заглушка без лишних ChildObjects
+            if not _write_minimized_main_table_from_reference(
+                ref_xml=ref_xml,
+                dst_xml=dst_xml,
+                needed_fields=set(),
+                overwrite=False,
+            ):
+                continue
+        print(
+            f"pull-dynamic-list: query-deps main {tag}.{name} из эталона основной КФ",
+            file=sys.stderr,
+        )
+        pulled.append(f"main-query:{folder}/{name}.xml")
+    # Цепочки Alias.RefAttr.NestedField — иначе QueryText ManualQuery не компилируется
+    # и DataPath списка «ломается».
+    pulled.extend(
+        enrich_query_nested_ref_attributes(
+            extension_dump, main_dump_root, main_reference_root
+        )
+    )
+    return pulled
+
+
+def collect_full_bundle_object_pairs(dump_root: Path) -> set[tuple[str, str]]:
+    """(MdTag, ObjName) для объектов с каталогом <TypeFolder>/<Name>/ — полная выгрузка, не для minimize."""
+    dump_root = dump_root.resolve()
+    pairs: set[tuple[str, str]] = set()
+    for tag, folder in MD_TAG_TO_FOLDER.items():
+        type_dir = dump_root / folder
+        if not type_dir.is_dir():
+            continue
+        for child in type_dir.iterdir():
+            if child.is_dir():
+                pairs.add((tag, child.name))
+    return pairs
+
+
+def pairs_from_archive_paths(
+    paths: list[str],
+    *,
+    config_root: str | None = None,
+) -> set[tuple[str, str]]:
+    """Пары метаданных из путей sync/archive: <ConfigRoot>/<TypeFolder>/<Name>[.xml]."""
+    pairs: set[tuple[str, str]] = set()
+    for raw in paths:
+        p = raw.replace("\\", "/").strip()
+        if not p:
+            continue
+        parts = p.split("/")
+        if len(parts) < 3:
+            continue
+        if config_root is not None and parts[0] != config_root:
+            continue
+        folder = parts[1]
+        tag = FOLDER_TO_MD_TAG.get(folder)
+        if not tag:
+            continue
+        obj_part = parts[2]
+        name = obj_part[:-4] if obj_part.endswith(".xml") else obj_part
+        if name:
+            pairs.add((tag, name))
+    return pairs
+
+
+def _minimize_main_table_metadata_bytes(
+    raw: bytes,
+    *,
+    needed_fields: set[str],
+    allowed_document_type_names: set[str] | None = None,
+) -> bytes | None:
+    """Урезает ChildObjects в сыром XML, сохраняя исходные namespace-префиксы."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    for tag in _TRIM_CHILD_LOCAL_NAMES:
+        text = re.sub(
+            rf'(?s)\s*<{tag}\s+uuid="[^"]*">.*?</{tag}>',
+            "",
+            text,
+        )
+        text = re.sub(rf"\s*<{tag}>[^<]*</{tag}>", "", text)
+
+    allowed_docs = allowed_document_type_names
+
+    def _narrow_types(block: str) -> str:
+        """Убирает cfg:DocumentRef.* вне allowed — иначе каскад заглушек по составному типу."""
+        if not allowed_docs:
+            return block
+
+        def _type_block_repl(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            kept: list[str] = []
+            for tm in re.finditer(r"<v8:Type>([^<]+)</v8:Type>", inner):
+                val = tm.group(1).strip()
+                dm = re.match(r"cfg:DocumentRef\.([А-Яа-яA-Za-z0-9_]+)$", val)
+                if dm and dm.group(1) not in allowed_docs:
+                    continue
+                kept.append(tm.group(0))
+            if not kept:
+                return (
+                    "<Type>\n\t\t\t\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t\t\t\t</Type>"
+                )
+            body = "".join(f"\n\t\t\t\t\t\t{x}" for x in kept)
+            return f"<Type>{body}\n\t\t\t\t\t</Type>"
+
+        return re.sub(r"(?s)<Type>(.*?)</Type>", _type_block_repl, block, count=1)
+
+    def _attribute_replacer(match: re.Match[str]) -> str:
+        block = match.group(0)
+        name_m = re.search(r"<Name>([^<]+)</Name>", block)
+        if not name_m:
+            return ""
+        if name_m.group(1).strip() not in needed_fields:
+            return ""
+        if "TabularSection" in block or ".Form." in block:
+            return ""
+        block = re.sub(
+            r"(?s)<ChoiceParameterLinks>.*?</ChoiceParameterLinks>",
+            "<ChoiceParameterLinks/>",
+            block,
+        )
+        block = re.sub(r"(?s)<LinkByType>.*?</LinkByType>", "<LinkByType/>", block)
+        block = re.sub(r"(?s)<xr:DataPath[^>]*>.*?</xr:DataPath>", "", block)
+        # Урезанный Type часто несовместим с Indexing из эталона → модалка конфигуратора.
+        block = re.sub(
+            r"<Indexing>[^<]*</Indexing>",
+            "<Indexing>DontIndex</Indexing>",
+            block,
+        )
+        block = re.sub(
+            r"<FullTextSearch>[^<]*</FullTextSearch>",
+            "<FullTextSearch>DontUse</FullTextSearch>",
+            block,
+        )
+        block = _narrow_types(block)
+        return block
+
+    text = re.sub(
+        r'(?s)\s*<Attribute\s+uuid="[^"]*">.*?</Attribute>',
+        _attribute_replacer,
+        text,
+    )
+
+    # Заглушка MainTable не должна тянуть движения регистров (каскад AccountingRegister/бит_*).
+    text = re.sub(
+        r"(?s)\s*<RegisterRecords>.*?</RegisterRecords>",
+        "\n\t\t\t<RegisterRecords/>",
+        text,
+    )
+    text = re.sub(r"\s*<RegisterRecords\s*/>", "\n\t\t\t<RegisterRecords/>", text)
+
+    # Без файла нумератора конфигуратор: «Неизвестный объект метаданных — DocumentNumerator.*».
+    text = re.sub(r"<Numerator>[^<]*</Numerator>", "<Numerator/>", text)
+
+    text = re.sub(
+        r"(?s)\s*<Characteristics>.*?</Characteristics>",
+        "\n\t\t\t<Characteristics/>",
+        text,
+    )
+    # InputByString на урезанные Attribute часто даёт «неверное поле для ввода по строке».
+    text = re.sub(
+        r"\s*<xr:Field>[^<]*\.Attribute\.[^<]+</xr:Field>",
+        "",
+        text,
+    )
+    for prop in (
+        "DefaultObjectForm",
+        "DefaultListForm",
+        "DefaultChoiceForm",
+        "DefaultFolderForm",
+        "AuxiliaryObjectForm",
+        "AuxiliaryListForm",
+        "AuxiliaryChoiceForm",
+        "AuxiliaryFolderForm",
+    ):
+        text = re.sub(rf"\s*<{prop}>[^<]*</{prop}>", f"\n\t\t\t<{prop}/>", text)
+
+    out = text.encode("utf-8")
+    if raw.startswith(b"\xef\xbb\xbf") and not out.startswith(b"\xef\xbb\xbf"):
+        out = b"\xef\xbb\xbf" + out
+    return out
+
+
+def _xml_is_adopted_object(text: str) -> bool:
+    return "<ObjectBelonging>Adopted</ObjectBelonging>" in text
+
+
+def _attribute_names_in_metadata_xml(text: str) -> set[str]:
+    names: set[str] = set()
+    for m in re.finditer(
+        r'(?s)<Attribute\s+uuid="[^"]*">.*?<Name>([^<]+)</Name>',
+        text,
+    ):
+        names.add(m.group(1).strip())
+    # Табличные части (и их реквизиты), измерения/ресурсы занимают имя в том же
+    # пространстве, что и реквизиты: добавлять одноимённый Attribute нельзя.
+    for tag in ("TabularSection", "Dimension", "Resource", "AddressingAttribute"):
+        for m in re.finditer(
+            rf'(?s)<{tag}\s+uuid="[^"]*">.*?<Name>([^<]+)</Name>',
+            text,
+        ):
+            names.add(m.group(1).strip())
+    for m in re.finditer(r'<xr:StandardAttribute\s+name="([^"]+)"', text):
+        names.add(m.group(1).strip())
+    return names
+
+
+def _extract_named_attribute_outer_xml(text: str, attr_name: str) -> str | None:
+    for m in re.finditer(
+        r'(?s)(\s*<Attribute\s+uuid="[^"]*">.*?</Attribute>)',
+        text,
+    ):
+        block = m.group(1)
+        nm = re.search(r"<Name>([^<]+)</Name>", block)
+        if nm and nm.group(1).strip() == attr_name:
+            return block.strip()
+    return None
+
+
+def _extract_standard_attribute_outer_xml(text: str, attr_name: str) -> str | None:
+    m = re.search(
+        rf'(?s)(\s*<xr:StandardAttribute\s+name="{re.escape(attr_name)}".*?</xr:StandardAttribute>)',
+        text,
+    )
+    return m.group(1).strip() if m else None
+
+
+def _default_type_xml_for_attr_name(attr_name: str) -> str:
+    if attr_name.lower().startswith("дата") or attr_name in {"Date", "Дата"}:
+        return (
+            "\t\t\t\t\t<Type>\n"
+            "\t\t\t\t\t\t<v8:Type>xs:dateTime</v8:Type>\n"
+            "\t\t\t\t\t\t<v8:DateQualifiers>\n"
+            "\t\t\t\t\t\t\t<v8:DateFractions>Date</v8:DateFractions>\n"
+            "\t\t\t\t\t\t</v8:DateQualifiers>\n"
+            "\t\t\t\t\t</Type>"
+        )
+    if attr_name in {"Закрыт", "Аннулирован"} or attr_name.startswith("Это"):
+        return "\t\t\t\t\t<Type>\n\t\t\t\t\t\t<v8:Type>xs:boolean</v8:Type>\n\t\t\t\t\t</Type>"
+    return (
+        "\t\t\t\t\t<Type>\n"
+        "\t\t\t\t\t\t<v8:Type>xs:string</v8:Type>\n"
+        "\t\t\t\t\t\t<v8:StringQualifiers>\n"
+        "\t\t\t\t\t\t\t<v8:Length>100</v8:Length>\n"
+        "\t\t\t\t\t\t\t<v8:AllowedLength>Variable</v8:AllowedLength>\n"
+        "\t\t\t\t\t\t</v8:StringQualifiers>\n"
+        "\t\t\t\t\t</Type>"
+    )
+
+
+def _type_inner_from_attribute_block(block: str) -> str | None:
+    m = re.search(r"(?s)(<Type>.*?</Type>)", block)
+    return m.group(1) if m else None
+
+
+def _make_attribute_xml(*, name: str, type_xml: str, adopted: bool) -> str:
+    import uuid as uuid_mod
+
+    uid = str(uuid_mod.uuid4())
+    type_block = type_xml if type_xml.strip().startswith("<Type>") else type_xml
+    if not type_block.strip().startswith("<Type>"):
+        type_block = _default_type_xml_for_attr_name(name)
+    # нормализовать отступы Type
+    if "\n" not in type_block.strip():
+        type_block = f"\t\t\t\t\t{type_block.strip()}"
+    belonging = (
+        "\t\t\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\n" if adopted else ""
+    )
+    internal = "\t\t\t\t<InternalInfo/>\n" if adopted else ""
+    return (
+        f'\t\t\t<Attribute uuid="{uid}">\n'
+        f"{internal}"
+        f"\t\t\t\t<Properties>\n"
+        f"{belonging}"
+        f"\t\t\t\t\t<Name>{name}</Name>\n"
+        f"\t\t\t\t\t<Comment/>\n"
+        f"{type_block if type_block.startswith(chr(9)) else chr(9)*5 + type_block}\n"
+        f"\t\t\t\t</Properties>\n"
+        f"\t\t\t</Attribute>"
+    )
+
+
+def _insert_attribute_before_childobjects_end(text: str, attr_xml: str) -> str:
+    # вставить перед </ChildObjects> верхнего уровня объекта
+    idx = text.rfind("</ChildObjects>")
+    if idx >= 0:
+        return text[:idx] + attr_xml + "\n" + text[idx:]
+    # Пустой самозакрывающийся ChildObjects у заглушек minimize.
+    m = re.search(r"<ChildObjects\s*/>", text)
+    if not m:
+        return text
+    body = attr_xml if attr_xml.endswith("\n") else attr_xml + "\n"
+    return (
+        text[: m.start()]
+        + f"<ChildObjects>\n{body}\t\t</ChildObjects>"
+        + text[m.end() :]
+    )
+
+
+def _ensure_standard_attribute(text: str, std_name: str, ref_texts: list[str]) -> str:
+    if re.search(rf'<xr:StandardAttribute\s+name="{re.escape(std_name)}"', text):
+        return text
+    block = None
+    for rt in ref_texts:
+        block = _extract_standard_attribute_outer_xml(rt, std_name)
+        if block:
+            break
+    if not block:
+        block = _STD_ATTR_MINIMAL.format(name=std_name)
+    if "<StandardAttributes>" in text:
+        return text.replace(
+            "</StandardAttributes>",
+            f"\n{block}\n\t\t\t</StandardAttributes>",
+            1,
+        )
+    # вставить пустой блок StandardAttributes перед </Properties> первого объекта
+    m = re.search(r"(</Properties>\s*<ChildObjects>)", text)
+    if not m:
+        return text
+    insert = (
+        f"\t\t\t<StandardAttributes>\n{block}\n\t\t\t</StandardAttributes>\n\t\t"
+    )
+    return text[: m.start()] + insert + text[m.start() :]
+
+
+def enrich_metadata_xml_for_dynamic_list_fields(
+    dst_xml: Path,
+    needed_fields: set[str],
+    reference_xml_paths: list[Path],
+    *,
+    md_tag: str = "",
+) -> list[str]:
+    """
+    Добавляет недостающие Attribute для полей DynamicList.
+    Не трогает каталог Forms.
+    Для Adopted-объектов расширения: только Adopted Attribute; StandardAttributes не добавляются
+    (они берутся из основной конфигурации после слияния).
+    """
+    if not dst_xml.is_file() or not needed_fields:
+        return []
+    try:
+        text = dst_xml.read_text(encoding="utf-8-sig")
+    except OSError:
+        return []
+
+    adopted = _xml_is_adopted_object(text)
+    existing = _attribute_names_in_metadata_xml(text)
+    allowed_std = _STANDARD_ATTRS_BY_MD_TAG.get(md_tag, frozenset())
+    ref_texts: list[str] = []
+    for rp in reference_xml_paths:
+        if rp.is_file():
+            try:
+                ref_texts.append(rp.read_text(encoding="utf-8-sig"))
+            except OSError:
+                continue
+
+    added: list[str] = []
+    for field in sorted(needed_fields):
+        if not field:
+            continue
+        if field in _DYNAMIC_LIST_PLATFORM_FIELDS:
+            continue
+        std_name = _QUERY_ALIAS_TO_STANDARD_ATTR.get(field)
+        if std_name:
+            if adopted:
+                # Стандартные реквизиты Adopted — из основной КФ, не дублировать в расширении.
+                continue
+            if allowed_std and std_name not in allowed_std:
+                continue
+            if std_name in existing or field in existing:
+                continue
+            text = _ensure_standard_attribute(text, std_name, ref_texts)
+            existing.add(std_name)
+            added.append(f"std:{std_name}")
+            continue
+
+        if field in existing:
+            continue
+
+        src_block = None
+        for rt in ref_texts:
+            src_block = _extract_named_attribute_outer_xml(rt, field)
+            if src_block:
+                break
+
+        if adopted:
+            # Не синтезировать новые Adopted-реквизиты: только копировать уже Adopted из эталона расширения.
+            src_adopted = None
+            for rt in ref_texts:
+                block = _extract_named_attribute_outer_xml(rt, field)
+                if block and "ObjectBelonging>Adopted" in block:
+                    src_adopted = block
+                    break
+            if not src_adopted:
+                continue
+            import uuid as uuid_mod
+
+            attr_xml = re.sub(
+                r'uuid="[^"]*"',
+                f'uuid="{uuid_mod.uuid4()}"',
+                src_adopted,
+                count=1,
+            )
+            if not attr_xml.startswith("\t"):
+                attr_xml = "\t\t\t" + attr_xml
+        else:
+            type_xml = (
+                _type_inner_from_attribute_block(src_block)
+                if src_block
+                else _default_type_xml_for_attr_name(field)
+            )
+            if src_block:
+                import uuid as uuid_mod
+
+                attr_xml = re.sub(
+                    r'uuid="[^"]*"',
+                    f'uuid="{uuid_mod.uuid4()}"',
+                    src_block,
+                    count=1,
+                )
+                if not attr_xml.startswith("\t"):
+                    attr_xml = "\t\t\t" + attr_xml
+            else:
+                attr_xml = _make_attribute_xml(
+                    name=field, type_xml=type_xml or "", adopted=False
+                )
+
+        text = _insert_attribute_before_childobjects_end(text, attr_xml)
+        if field in _attribute_names_in_metadata_xml(text):
+            existing.add(field)
+            added.append(field)
+        else:
+            # Вставка не удалась (нет ChildObjects) — не помечать как добавленное.
+            continue
+
+    if added:
+        raw0 = dst_xml.read_bytes()
+        enc_bom = raw0.startswith(b"\xef\xbb\xbf")
+        data = text.encode("utf-8")
+        if enc_bom:
+            data = b"\xef\xbb\xbf" + data
+        dst_xml.write_bytes(data)
+    return added
+
+
+def _strip_standard_attributes_from_adopted_xml(dst_xml: Path) -> bool:
+    """Убирает ошибочно вставленный блок StandardAttributes у Adopted-объекта."""
+    if not dst_xml.is_file():
+        return False
+    try:
+        text = dst_xml.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    if not _xml_is_adopted_object(text):
+        return False
+    if "<StandardAttributes>" not in text:
+        return False
+    new_text = re.sub(r"(?s)\s*<StandardAttributes>.*?</StandardAttributes>", "", text)
+    if new_text == text:
+        return False
+    raw0 = dst_xml.read_bytes()
+    data = new_text.encode("utf-8")
+    if raw0.startswith(b"\xef\xbb\xbf"):
+        data = b"\xef\xbb\xbf" + data
+    dst_xml.write_bytes(data)
+    return True
+
+
+def _write_minimized_main_table_from_reference(
+    *,
+    ref_xml: Path,
+    dst_xml: Path,
+    needed_fields: set[str],
+    overwrite: bool,
+    allowed_document_type_names: set[str] | None = None,
+) -> bool:
+    """Записать урезанный MainTable из эталона (как для основной КФ)."""
+    if not ref_xml.is_file():
+        return False
+    if not overwrite and dst_xml.is_file():
+        return False
+    try:
+        raw = ref_xml.read_bytes()
+    except OSError:
+        return False
+    body = _minimize_main_table_metadata_bytes(
+        raw,
+        needed_fields=needed_fields,
+        allowed_document_type_names=allowed_document_type_names,
+    )
+    if body is None:
+        return False
+    dst_xml.parent.mkdir(parents=True, exist_ok=True)
+    dst_xml.write_bytes(body)
+    return True
+
+
+def clear_register_records_for_main_table_docs(
+    dump_root: Path,
+    forms_root: Path,
+) -> list[str]:
+    """Очищает RegisterRecords у документов MainTable из форм (анти-каскад регистраторов)."""
+    dump_root = dump_root.resolve()
+    forms_root = forms_root.resolve()
+    cleared: list[str] = []
+    for tag, name in sorted(collect_dynamic_list_main_table_pairs(forms_root)):
+        if tag != "Document":
+            continue
+        folder = MD_TAG_TO_FOLDER.get(tag)
+        if not folder:
+            continue
+        xml_path = dump_root / folder / f"{name}.xml"
+        if not xml_path.is_file():
+            continue
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        new_text = re.sub(
+            r"(?s)\s*<RegisterRecords>.*?</RegisterRecords>",
+            "\n\t\t\t<RegisterRecords/>",
+            text,
+        )
+        if new_text == text and "<RegisterRecords/>" in text:
+            continue
+        if new_text == text:
+            continue
+        data = new_text.encode("utf-8")
+        if not data.startswith(b"\xef\xbb\xbf"):
+            data = b"\xef\xbb\xbf" + data
+        xml_path.write_bytes(data)
+        cleared.append(f"{folder}/{name}.xml")
+    return cleared
+
+
+def remove_orphan_register_stubs_not_in_reference(
+    dump_root: Path,
+    reference_root: Path,
+) -> list[str]:
+    """
+    Удаляет регистры в выгрузке расширения, которых нет в эталоне расширения
+    (типичный мусор после копирования RegisterRecords из основной КФ).
+    """
+    dump_root = dump_root.resolve()
+    reference_root = reference_root.resolve()
+    removed: list[str] = []
+    for folder in (
+        "AccumulationRegisters",
+        "AccountingRegisters",
+        "InformationRegisters",
+    ):
+        dump_dir = dump_root / folder
+        ref_dir = reference_root / folder
+        if not dump_dir.is_dir():
+            continue
+        ref_names = (
+            {p.stem for p in ref_dir.glob("*.xml")} if ref_dir.is_dir() else set()
+        )
+        for fx in list(dump_dir.glob("*.xml")):
+            if fx.stem in ref_names:
+                continue
+            try:
+                fx.unlink()
+                removed.append(f"{folder}/{fx.name}")
+            except OSError:
+                continue
+            sub = dump_dir / fx.stem
+            if sub.is_dir():
+                shutil.rmtree(sub, ignore_errors=True)
+    return removed
+
+
+def pull_dynamic_list_main_table_bundles(
+    dump_root: Path,
+    reference_root: Path,
+    *,
+    overwrite: bool = True,
+    skip_minimize_pairs: set[tuple[str, str]] | None = None,
+    main_reference_root: Path | None = None,
+    main_dump_root: Path | None = None,
+) -> list[str]:
+    """
+    Копирует из эталона урезанные .xml объектов MainTable для DynamicList.
+
+    Для расширения (main_reference_root + main_dump_root):
+      — в основную выгрузку кладётся урезанный объект из эталона основной КФ (как при загрузке основной);
+      — Adopted-объекты расширения не заменяются minimize; восстанавливаются из эталона расширения при порче;
+      — лишние регистры (не из эталона расширения) удаляются.
+    """
+    dump_root = dump_root.resolve()
+    reference_root = reference_root.resolve()
+    if not dump_root.is_dir():
+        raise FileNotFoundError(f"Каталог выгрузки не найден: {dump_root}")
+    if not reference_root.is_dir():
+        raise FileNotFoundError(f"Эталон не найден: {reference_root}")
+
+    main_ref = main_reference_root.resolve() if main_reference_root else None
+    main_dump = main_dump_root.resolve() if main_dump_root else None
+    extension_mode = main_ref is not None and main_dump is not None
+
+    field_needs = collect_dynamic_list_field_needs(dump_root)
+    pairs = collect_dynamic_list_main_table_pairs(dump_root)
+    allowed_document_types = {name for tag, name in pairs if tag == "Document"}
+    skip: set[tuple[str, str]] = collect_full_bundle_object_pairs(dump_root)
+    if skip_minimize_pairs:
+        skip |= skip_minimize_pairs
+    pulled: list[str] = []
+
+    # Потребности MainTable из форм основной выгрузки — не затирать при доборе из расширения.
+    main_field_needs: dict[tuple[str, str], set[str]] = {}
+    if extension_mode and main_dump is not None and main_dump.is_dir():
+        main_field_needs = collect_dynamic_list_field_needs(main_dump)
+
+    # Документы с ТЧ в QueryText: восстановить полный объект, если выгрузка урезана.
+    full_ref = main_ref if main_ref is not None else reference_root
+    full_dst = main_dump if (extension_mode and main_dump is not None) else dump_root
+    full_docs = collect_documents_needing_full_bundle_for_query(dump_root, full_ref)
+    for doc_name in sorted(full_docs):
+        skip.add(("Document", doc_name))
+        dump_xml = full_dst / "Documents" / f"{doc_name}.xml"
+        ref_xml = full_ref / "Documents" / f"{doc_name}.xml"
+        if not ref_xml.is_file():
+            continue
+        missing_ts = (not dump_xml.is_file()) or dump_object_missing_tabular_sections_vs_reference(
+            dump_xml, ref_xml
+        )
+        if not missing_ts:
+            continue
+        restored = restore_full_metadata_object_from_reference(
+            dump_root=full_dst,
+            reference_root=full_ref,
+            tag="Document",
+            name=doc_name,
+        )
+        if restored:
+            print(
+                f"pull-dynamic-list: полный Document.{doc_name} из эталона (ТЧ в QueryText)",
+                file=sys.stderr,
+            )
+            pulled.extend(restored)
+
+    for tag, name in sorted(pairs):
+        folder = MD_TAG_TO_FOLDER.get(tag)
+        if not folder:
+            continue
+        dst_xml = dump_root / folder / f"{name}.xml"
+        dst_dir = dump_root / folder / name
+        needed = set(field_needs.get((tag, name), set()))
+        needed |= set(main_field_needs.get((tag, name), set()))
+
+        for form_xml in dump_root.rglob("Form.xml"):
+            try:
+                ft = form_xml.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if f"{tag}.{name}</MainTable>" not in ft:
+                continue
+            for qm in re.finditer(
+                rf"(?:Справочник|Документ|Catalog|Document)\.{re.escape(name)}\.([А-Яа-яA-Za-z0-9_]+)",
+                ft,
+            ):
+                needed.add(qm.group(1))
+
+        ext_ref_xml = reference_root / folder / f"{name}.xml"
+        main_ref_xml = (
+            (main_ref / folder / f"{name}.xml") if main_ref is not None else None
+        )
+
+        # Как для основной КФ: урезанный MainTable из эталона основной — в выгрузку основной.
+        # Наличие Forms/ у Adopted в расширении НЕ отменяет добор реквизитов в основную КФ
+        # (иначе ManualQuery расширения не видит НомерСчета и т.п.).
+        # Полный документ с ТЧ (full_docs) minimize не затираем.
+        if extension_mode and main_ref_xml is not None and main_ref_xml.is_file():
+            main_dst = main_dump / folder / f"{name}.xml"
+            skip_main_minimize = tag == "Document" and name in full_docs
+            if main_dst.is_file():
+                try:
+                    needed |= _attribute_names_in_metadata_xml(
+                        main_dst.read_text(encoding="utf-8", errors="replace")
+                    )
+                except OSError:
+                    pass
+            # DocumentRef: MainTable обеих выгрузок + однозначные типы нужных реквизитов.
+            allowed_docs = set(allowed_document_types)
+            if main_dump is not None:
+                allowed_docs |= {
+                    n
+                    for t, n in collect_dynamic_list_main_table_pairs(main_dump)
+                    if t == "Document"
+                }
+            try:
+                ref_text = main_ref_xml.read_text(encoding="utf-8", errors="replace")
+                for field in needed:
+                    block = _extract_named_attribute_outer_xml(ref_text, field)
+                    if not block:
+                        continue
+                    refs = re.findall(
+                        r"<v8:Type>cfg:DocumentRef\.([^<]+)</v8:Type>", block
+                    )
+                    if len(refs) == 1:
+                        allowed_docs.add(refs[0].strip())
+            except OSError:
+                pass
+            allowed_docs |= set(full_docs)
+            if (
+                not skip_main_minimize
+                and _write_minimized_main_table_from_reference(
+                    ref_xml=main_ref_xml,
+                    dst_xml=main_dst,
+                    needed_fields=needed,
+                    overwrite=True,
+                    allowed_document_type_names=allowed_docs or None,
+                )
+            ):
+                print(
+                    f"pull-dynamic-list: main MainTable из эталона {tag}.{name}",
+                    file=sys.stderr,
+                )
+                pulled.append(f"main:{folder}/{name}.xml")
+
+        dst_adopted = dst_xml.is_file() and _xml_is_adopted_object(
+            dst_xml.read_text(encoding="utf-8", errors="replace")
+        )
+        ref_adopted = ext_ref_xml.is_file() and _xml_is_adopted_object(
+            ext_ref_xml.read_text(encoding="utf-8", errors="replace")
+        )
+        has_forms = dst_dir.is_dir() or (tag, name) in skip
+
+        # Adopted / формы расширения — не затирать minimize из основной КФ.
+        if dst_adopted or ref_adopted or has_forms:
+            ref_obj_dir = reference_root / folder / name
+            if ref_adopted and (not dst_xml.is_file() or not dst_adopted):
+                dst_xml.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ext_ref_xml, dst_xml)
+                print(
+                    f"pull-dynamic-list: восстановлен Adopted {tag}.{name} из эталона расширения",
+                    file=sys.stderr,
+                )
+                pulled.append(str(dst_xml.relative_to(dump_root)) + "#restore")
+                dst_adopted = True
+            # Вместе с Adopted .xml нужны Forms/ и прочие дочерние файлы объекта.
+            if (
+                ref_adopted
+                and ref_obj_dir.is_dir()
+                and not dst_dir.is_dir()
+            ):
+                shutil.copytree(ref_obj_dir, dst_dir)
+                print(
+                    f"pull-dynamic-list: восстановлен каталог объекта {tag}.{name} из эталона расширения",
+                    file=sys.stderr,
+                )
+                pulled.append(f"{folder}/{name}/#restore-dir")
+                has_forms = True
+            if dst_xml.is_file() and dst_adopted:
+                if _strip_standard_attributes_from_adopted_xml(dst_xml):
+                    print(
+                        f"pull-dynamic-list: удалены StandardAttributes у Adopted {tag}.{name}",
+                        file=sys.stderr,
+                    )
+            if not dst_xml.is_file():
+                continue
+            print(
+                f"pull-dynamic-list: без минимизации {tag}.{name} — обогащение реквизитов DynamicList",
+                file=sys.stderr,
+            )
+            ref_candidates = [p for p in (main_ref_xml, ext_ref_xml) if p and p.is_file()]
+            added = enrich_metadata_xml_for_dynamic_list_fields(
+                dst_xml, needed, ref_candidates, md_tag=tag
+            )
+            if added:
+                print(
+                    f"  + {tag}.{name}: {', '.join(added)}",
+                    file=sys.stderr,
+                )
+                pulled.append(str(dst_xml.relative_to(dump_root)) + "#enrich")
+            continue
+
+        # Обычная заглушка MainTable в текущей выгрузке
+        ref_xml = None
+        if main_ref_xml is not None and main_ref_xml.is_file():
+            ref_xml = main_ref_xml
+        elif ext_ref_xml.is_file():
+            ref_xml = ext_ref_xml
+        if ref_xml is None:
+            print(
+                f"pull-dynamic-list: в эталоне нет {tag}.{name}",
+                file=sys.stderr,
+            )
+            continue
+        if dst_dir.is_dir():
+            shutil.rmtree(dst_dir, ignore_errors=True)
+        if _write_minimized_main_table_from_reference(
+            ref_xml=ref_xml,
+            dst_xml=dst_xml,
+            needed_fields=needed,
+            overwrite=overwrite,
+            allowed_document_type_names=allowed_document_types if extension_mode else None,
+        ):
+            pulled.append(str(dst_xml.relative_to(dump_root)))
+
+    if extension_mode:
+        query_pulled = pull_manual_query_objects_into_main_dump(
+            dump_root,
+            main_ref,
+            main_dump,
+            skip_pairs=set(pairs) | skip,
+        )
+        pulled.extend(query_pulled)
+        orphans = remove_orphan_register_stubs_not_in_reference(
+            dump_root, reference_root
+        )
+        if orphans:
+            print(
+                f"pull-dynamic-list: удалены регистры вне эталона расширения: {len(orphans)}",
+                file=sys.stderr,
+            )
+            for p in orphans:
+                print(f"  -{p}", file=sys.stderr)
+                pulled.append(f"-{p}")
+    else:
+        # Основная КФ: добор регистров/перечислений из QueryText форм фрагмента.
+        query_pulled = pull_manual_query_objects_into_main_dump(
+            dump_root,
+            reference_root,
+            dump_root,
+            skip_pairs=set(pairs) | skip,
+        )
+        pulled.extend(query_pulled)
+
+    removed_styles = _remove_platform_builtin_style_items(dump_root)
+    pulled.extend(removed_styles)
+    for sanitize_root in {dump_root, main_dump} if main_dump is not None else {dump_root}:
+        if sanitize_root is None or not sanitize_root.is_dir():
+            continue
+        cleared = sanitize_missing_document_numerator_refs(sanitize_root)
+        if cleared:
+            print(
+                f"pull-dynamic-list: очищен Numerator без файла нумератора: {len(cleared)}",
+                file=sys.stderr,
+            )
+            pulled.extend(f"~{p}" for p in cleared)
+    return pulled
+
+
+def sanitize_missing_document_numerator_refs(dump_root: Path) -> list[str]:
+    """Документы с <Numerator>DocumentNumerator.X</Numerator> без X.xml → <Numerator/>."""
+    dump_root = dump_root.resolve()
+    docs = dump_root / "Documents"
+    if not docs.is_dir():
+        return []
+    cleared: list[str] = []
+    for xml_path in docs.glob("*.xml"):
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        nums = re.findall(
+            r"<Numerator>\s*(DocumentNumerator\.([^<]+))\s*</Numerator>", text
+        )
+        if not nums:
+            continue
+        missing = False
+        for _full, name in nums:
+            if not (dump_root / "DocumentNumerators" / f"{name.strip()}.xml").is_file():
+                missing = True
+                break
+        if not missing:
+            continue
+        new_text = re.sub(r"<Numerator>[^<]*</Numerator>", "<Numerator/>", text)
+        if new_text == text:
+            continue
+        data = new_text.encode("utf-8")
+        raw0 = xml_path.read_bytes()
+        if raw0.startswith(b"\xef\xbb\xbf"):
+            data = b"\xef\xbb\xbf" + data
+        xml_path.write_bytes(data)
+        cleared.append(f"Documents/{xml_path.name}")
+    return cleared
+
+
+def _remove_platform_builtin_style_items(dump_root: Path) -> list[str]:
+    """Удаляет ошибочные заглушки StyleItem с именами элементов темы платформы."""
+    folder = dump_root / "StyleItems"
+    if not folder.is_dir():
+        return []
+    removed: list[str] = []
+    for name in PLATFORM_BUILTIN_STYLE_ITEMS:
+        xml_path = folder / f"{name}.xml"
+        if xml_path.is_file():
+            xml_path.unlink()
+            removed.append(f"-StyleItems/{name}.xml")
+        dir_path = folder / name
+        if dir_path.is_dir():
+            shutil.rmtree(dir_path, ignore_errors=True)
+            removed.append(f"-StyleItems/{name}/")
+    return removed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Metadata checks for 1C dump.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_dep = sub.add_parser("check-dependencies", help="Check missing metadata references.")
+    p_dep.add_argument("--dump-root", required=True)
+    p_dep.add_argument(
+        "--merge-child-keys-from",
+        default="",
+        help="Дополнительный корень выгрузки: объединить ChildObjects с основным (для проверки расширения).",
+    )
+    p_dep.add_argument("--strict", action="store_true")
+    p_dep.add_argument("--count-only", action="store_true")
+
+    p_child = sub.add_parser("check-child-objects", help="Check ChildObjects against form files.")
+    p_child.add_argument("--dump-root", required=True)
+
+    p_strip = sub.add_parser(
+        "strip-missing-child-files",
+        help="Remove Form/Template ChildObjects (and Default*Form) when the file is absent.",
+    )
+    p_strip.add_argument("--dump-root", required=True)
+
+    p_dangle = sub.add_parser(
+        "strip-dangling-form-refs",
+        help="Clear ChoiceForm/Default*Form values pointing to a Form file that is not in the dump.",
+    )
+    p_dangle.add_argument("--dump-root", required=True)
+
+    p_repair = sub.add_parser(
+        "repair-incomplete-stubs",
+        help="Replace empty EventSubscription/ScheduledJob/journal/BP/CVT stubs from reference or fix in place.",
+    )
+    p_repair.add_argument("--dump-root", required=True)
+    p_repair.add_argument("--reference-root", default="")
+
+    p_dl = sub.add_parser(
+        "pull-dynamic-list-main-tables",
+        help="Copy MainTable metadata objects for DynamicList form attributes from reference dump.",
+    )
+    p_dl.add_argument("--dump-root", required=True)
+    p_dl.add_argument("--reference-root", required=True)
+    p_dl.add_argument(
+        "--main-reference-root",
+        default="",
+        help="Эталон основной КФ (для расширения: добор реквизитов Adopted из Конфигурация).",
+    )
+    p_dl.add_argument(
+        "--main-dump-root",
+        default="",
+        help="Выгрузка основной КФ рядом с расширением — обогатить заглушки MainTable там же.",
+    )
+    p_dl.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Не перезаписывать уже существующие объекты (по умолчанию — перезаписать заглушки).",
+    )
+
+    p_clr = sub.add_parser(
+        "clear-register-records-for-main-tables",
+        help="Очистить RegisterRecords у документов MainTable (формы из --forms-root) в --dump-root.",
+    )
+    p_clr.add_argument("--dump-root", required=True)
+    p_clr.add_argument(
+        "--forms-root",
+        required=True,
+        help="Каталог форм (обычно выгрузка расширения) для поиска MainTable.",
+    )
+
+    args = parser.parse_args()
+    dump_root = Path(args.dump_root).resolve()
+    if not dump_root.exists():
+        print(f"Каталог не найден: {dump_root}", file=sys.stderr)
+        return 2
+
+    if args.cmd == "check-dependencies":
+        cfg_file = dump_root / "Configuration.xml"
+        if not cfg_file.is_file():
+            print(
+                "В корне каталога выгрузки отсутствует Configuration.xml — проверка зависимостей и "
+                "/LoadConfigFromFiles из этого каталога невозможны.\n"
+                f"Ожидался файл: {cfg_file}\n"
+                "Создайте его, выполнив в каталоге репозитория: "
+                "scripts\\Normalize-ConfigurationDump.ps1 -DumpRoot \"<каталог_выгрузки>\" "
+                "(при необходимости с -EnsureDependencyStubs).",
+                file=sys.stderr,
+            )
+            return 2
+        child_keys = get_child_keys(dump_root)
+        if getattr(args, "merge_child_keys_from", "").strip():
+            merge_from = Path(args.merge_child_keys_from).resolve()
+            if merge_from.is_dir():
+                child_keys = child_keys | get_child_keys(merge_from)
+        missing = collect_missing_dependencies(dump_root, child_keys)
+        if args.count_only:
+            print(len(missing))
+            return 0
+        if missing:
+            print(
+                "Проверка метаданных: в XML есть ссылки на объекты (cfg:* / xr:Ref / MDObjectRef / QueryText / "
+                "style:color / Item FunctionalOption / OpenByValue / CommandName),\n"
+                "для которых нет объекта в Configuration.xml.\n"
+            )
+            print("\n".join(missing))
+            return 1 if args.strict else 0
+        print("Проверка ссылок на метаданные: конфликтов с Configuration.xml не найдено.")
+        return 0
+
+    if args.cmd == "check-child-objects":
+        warns = child_objects_warnings(dump_root)
+        for w in warns:
+            print(w)
+        return 0
+
+    if args.cmd == "strip-missing-child-files":
+        rows = strip_missing_form_and_template_child_objects(dump_root)
+        for row in rows:
+            print(row)
+        print(f"Готово. Объектов с вырезанными Form/Template без файлов: {len(rows)}")
+        return 0
+
+    if args.cmd == "strip-dangling-form-refs":
+        rows = strip_dangling_form_ref_elements(dump_root)
+        for row in rows:
+            print(row)
+        print(f"Готово. Файлов с очищенными ссылками на отсутствующие формы: {len(rows)}")
+        return 0
+
+    if args.cmd == "repair-incomplete-stubs":
+        ref = (
+            Path(args.reference_root).resolve()
+            if getattr(args, "reference_root", "").strip()
+            else None
+        )
+        if ref is not None and not ref.is_dir():
+            print(f"Эталон не найден: {ref}", file=sys.stderr)
+            ref = None
+        rows = repair_incomplete_fragment_metadata(dump_root, ref)
+        for row in rows:
+            print(row)
+        print(f"Готово. Исправлено неполных заглушек: {len(rows)}")
+        return 0
+
+    if args.cmd == "pull-dynamic-list-main-tables":
+        ref_root = Path(args.reference_root).resolve()
+        main_ref = (
+            Path(args.main_reference_root).resolve()
+            if getattr(args, "main_reference_root", "").strip()
+            else None
+        )
+        main_dump = (
+            Path(args.main_dump_root).resolve()
+            if getattr(args, "main_dump_root", "").strip()
+            else None
+        )
+        try:
+            pulled = pull_dynamic_list_main_table_bundles(
+                dump_root,
+                ref_root,
+                overwrite=not args.no_overwrite,
+                main_reference_root=main_ref,
+                main_dump_root=main_dump,
+            )
+        except FileNotFoundError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        pairs = collect_dynamic_list_main_table_pairs(dump_root)
+        print(f"DynamicList MainTable: найдено привязок {len(pairs)}, скопировано путей: {len(pulled)}")
+        for p in pulled:
+            print(p)
+        return 0
+
+    if args.cmd == "clear-register-records-for-main-tables":
+        forms_root = Path(args.forms_root).resolve()
+        if not forms_root.is_dir():
+            print(f"Каталог форм не найден: {forms_root}", file=sys.stderr)
+            return 2
+        cleared = clear_register_records_for_main_table_docs(dump_root, forms_root)
+        print(f"RegisterRecords очищены у документов MainTable: {len(cleared)}")
+        for p in cleared:
+            print(p)
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

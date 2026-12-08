@@ -1,0 +1,81 @@
+﻿<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Перенос выгрузки 1С в конфигуратор"
+        Height="760" Width="1120"
+        MinHeight="560" MinWidth="900"
+        WindowStartupLocation="CenterScreen"
+        ShowActivated="True"
+        Background="#F3F3F3">
+  <DockPanel>
+    <StatusBar DockPanel.Dock="Bottom">
+      <StatusBarItem>
+        <TextBlock x:Name="StatusText" Text="Загрузка…" />
+      </StatusBarItem>
+    </StatusBar>
+    <GroupBox Header="Журнал" DockPanel.Dock="Bottom" Margin="8,0,8,8" Height="200">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Margin="8,0,0,0">
+          <Button x:Name="BtnCopyLog" Content="Копировать" Width="100" Margin="0,0,0,6" />
+          <Button x:Name="BtnClearLog" Content="Очистить" Width="100" />
+        </StackPanel>
+        <TextBox x:Name="LogBox"
+                 IsReadOnly="True"
+                 TextWrapping="NoWrap"
+                 HorizontalScrollBarVisibility="Auto"
+                 VerticalScrollBarVisibility="Auto"
+                 FontFamily="Consolas"
+                 FontSize="12"
+                 Background="#1E1E1E"
+                 Foreground="#DDDDDD" />
+      </DockPanel>
+    </GroupBox>
+    <TabControl x:Name="MainTabs" Margin="8">
+      <TabItem Header="Команды">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="320" />
+            <ColumnDefinition Width="8" />
+            <ColumnDefinition Width="*" />
+          </Grid.ColumnDefinitions>
+          <DockPanel Grid.Column="0">
+            <TextBlock DockPanel.Dock="Top" Margin="0,0,0,6" FontWeight="SemiBold"
+                       Text="Основные команды отмечены ★. Остальные — полный набор ключей скриптов."
+                       TextWrapping="Wrap" />
+            <ListBox x:Name="CommandList" DisplayMemberPath="Display" />
+          </DockPanel>
+          <Grid Grid.Column="2">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <TextBlock x:Name="CommandTitle" Grid.Row="0" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock x:Name="CommandDescription" Grid.Row="1" Margin="0,6,0,8" TextWrapping="Wrap" Foreground="#333333" />
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="ParamHost" />
+            </ScrollViewer>
+            <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,10,0,0">
+              <Button x:Name="BtnRun" Content="Выполнить" Width="140" Height="32" FontWeight="SemiBold" />
+              <Button x:Name="BtnStop" Content="Остановить" Width="120" Height="32" Margin="8,0,0,0" IsEnabled="False" />
+              <Button x:Name="BtnSaveParams" Content="Эти значения → в настройки" Width="220" Height="32" Margin="16,0,0,0" />
+            </StackPanel>
+          </Grid>
+        </Grid>
+      </TabItem>
+      <TabItem Header="Настройки">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Margin="0,0,0,8" TextWrapping="Wrap"
+                     Text="Значения по умолчанию для полей команд. При выполнении команды их можно изменить на вкладке «Команды». Файл: scripts\lib\ui\user.settings.json (не для git)." />
+          <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
+            <Button x:Name="BtnSaveSettings" Content="Сохранить настройки" Width="180" Height="32" />
+            <Button x:Name="BtnResetSettings" Content="Сбросить к умолчаниям" Width="180" Height="32" Margin="8,0,0,0" />
+          </StackPanel>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="SettingsHost" />
+          </ScrollViewer>
+        </DockPanel>
+      </TabItem>
+    </TabControl>
+  </DockPanel>
+</Window>

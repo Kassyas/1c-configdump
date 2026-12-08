@@ -1,0 +1,33 @@
+# Локальные пользовательские настройки UI (содержат пути вашей машины)
+scripts/lib/ui/user.settings.json
+
+# Python-кэш
+__pycache__/
+*.py[cod]
+*.pyo
+
+# ОС / редактор
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+.vscode/
+.idea/
+.cursor/
+
+# Архивы дистрибутивов
+*.7z
+*.zip
+
+# Рабочие каталоги фрагмента / типичные имена DestRoot рядом с репо
+/ConfigDumpOut/
+/DestRoot/
+/out/
+
+# Артефакты выгрузки / загрузки
+*.cf
+*.cfe
+*.cfu
+*.log
+sync-manifest.json
+ConfigDumpInfo.xml
