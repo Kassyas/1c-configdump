@@ -126,3 +126,43 @@ function Save-ConfigDumpSettings {
     [System.IO.File]::WriteAllText($path, $json + [Environment]::NewLine, $utf8Bom)
 }
 
+# Заполняет незаданные параметры CLI значениями из user.settings.json (fallback для консольных скриптов).
+# Явно переданные параметры (ключи $BoundParameters) имеют приоритет и не перезаписываются.
+# $AllowEmptySettings — ключи, для которых пустая строка из JSON считается осмысленным значением
+# (например ExtensionRootName = '' — «только основная КФ»). Для остальных пустое значение в JSON пропускается.
+function Merge-ConfigDumpSettingsIntoBoundParameters {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Collections.IDictionary] $BoundParameters,
+
+        [string[]] $SettingNames,
+
+        [string[]] $AllowEmptySettings = @()
+    )
+    $splat = @{}
+    foreach ($k in @($BoundParameters.Keys)) {
+        $splat[$k] = $BoundParameters[$k]
+    }
+    $settings = Read-ConfigDumpSettings
+    foreach ($name in $SettingNames) {
+        if ($splat.ContainsKey($name)) {
+            continue
+        }
+        if (-not $settings.Contains($name)) {
+            continue
+        }
+        $value = $settings[$name]
+        $allowEmpty = $AllowEmptySettings -contains $name
+        if ($null -eq $value) {
+            if ($allowEmpty) { $splat[$name] = '' }
+            continue
+        }
+        if (-not $allowEmpty -and ($value -is [string]) -and [string]::IsNullOrWhiteSpace($value)) {
+            continue
+        }
+        $splat[$name] = $value
+    }
+    return $splat
+}
+

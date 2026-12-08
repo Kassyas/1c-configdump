@@ -88,7 +88,8 @@ function ConvertTo-ConfigDumpProcessCommandLine {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string[]] $ArgumentList
+        [AllowEmptyCollection()]
+        [object[]] $ArgumentList
     )
     $quoted = New-Object System.Collections.Generic.List[string]
     foreach ($item in $ArgumentList) {
@@ -112,8 +113,11 @@ function New-ConfigDumpRedirectedProcess {
     param(
         [Parameter(Mandatory = $true)]
         [string] $FileName,
+        # object[], а не string[]: PS 5.1 отвергает [string[]] с пустым элементом
+        # («Cannot bind argument ... because it is an empty string») ещё до входа в функцию.
         [Parameter(Mandatory = $true)]
-        [string[]] $ArgumentList,
+        [AllowEmptyCollection()]
+        [object[]] $ArgumentList,
         [string] $WorkingDirectory = '',
         [hashtable] $Environment = @{}
     )

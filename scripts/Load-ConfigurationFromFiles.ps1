@@ -272,9 +272,11 @@ param(
     [string] $ExtensionRootName = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionSourceDir = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionName = '',
 
     [switch] $NoAutoExtension,
@@ -308,6 +310,14 @@ $ErrorActionPreference = 'Stop'
 $moduleManifest = Join-Path -Path $PSScriptRoot -ChildPath 'lib\powershell\ConfigDump.psd1'
 Import-Module -Name $moduleManifest -Force
 
-$code = Invoke-LoadConfigurationFromFiles @PSBoundParameters
+# Незаданные параметры заполняем из user.settings.json (fallback; явные параметры приоритетнее).
+$splat = Merge-ConfigDumpSettingsIntoBoundParameters -BoundParameters $PSBoundParameters -SettingNames @(
+    'PathTo1C', 'InfobasePath', 'ServerConnection', 'SourceDir', 'ArchivePath',
+    'ListFile', 'Format', 'LogFile', 'ReferenceConfigurationRoot', 'MainConfigurationReferenceRoot',
+    'MainConfigRootName', 'ExtensionRootName', 'ExtensionSourceDir', 'ExtensionName',
+    'PythonPath', 'DumpCfgOutPath', 'SessionLogPath'
+) -AllowEmptySettings @('ExtensionRootName')
+
+$code = Invoke-LoadConfigurationFromFiles @splat
 if ($null -eq $code) { $code = 0 }
 exit $code

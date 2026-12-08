@@ -173,6 +173,38 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path -Path $PSScriptRoot -ChildPath 'Repair-ExtensionConfigurationRoot.ps1')
 . (Join-Path -Path $PSScriptRoot -ChildPath 'lib\powershell\ConfigDump.Defaults.ps1')
 
+# Незаданные параметры заполняем из user.settings.json (fallback; явные параметры приоритетнее).
+# Чтение через dot-source функцию из ConfigDump.Defaults.ps1 — без повторного Import-Module,
+# чтобы не перезагружать модуль при вызове Normalize из Load/Sync в том же процессе.
+$settingsFromFile = Read-ConfigDumpUserSettingsFile
+if (-not $PSBoundParameters.ContainsKey('DumpRoot') -and $settingsFromFile.ContainsKey('DumpRoot') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['DumpRoot'])) {
+    $DumpRoot = [string]$settingsFromFile['DumpRoot']
+}
+if (-not $PSBoundParameters.ContainsKey('ReferenceConfigurationRoot') -and $settingsFromFile.ContainsKey('ReferenceConfigurationRoot') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['ReferenceConfigurationRoot'])) {
+    $ReferenceConfigurationRoot = [string]$settingsFromFile['ReferenceConfigurationRoot']
+}
+if (-not $PSBoundParameters.ContainsKey('MainConfigurationReferenceRoot') -and $settingsFromFile.ContainsKey('MainConfigurationReferenceRoot') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['MainConfigurationReferenceRoot'])) {
+    $MainConfigurationReferenceRoot = [string]$settingsFromFile['MainConfigurationReferenceRoot']
+}
+if (-not $PSBoundParameters.ContainsKey('ConfigName') -and $settingsFromFile.ContainsKey('ConfigName') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['ConfigName'])) {
+    $ConfigName = [string]$settingsFromFile['ConfigName']
+}
+if (-not $PSBoundParameters.ContainsKey('ConfigSynonym') -and $settingsFromFile.ContainsKey('ConfigSynonym') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['ConfigSynonym'])) {
+    $ConfigSynonym = [string]$settingsFromFile['ConfigSynonym']
+}
+if (-not $PSBoundParameters.ContainsKey('CompatibilityMode') -and $settingsFromFile.ContainsKey('CompatibilityMode') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['CompatibilityMode'])) {
+    $CompatibilityMode = [string]$settingsFromFile['CompatibilityMode']
+}
+if (-not $PSBoundParameters.ContainsKey('PythonPath') -and $settingsFromFile.ContainsKey('PythonPath') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['PythonPath'])) {
+    $PythonPath = [string]$settingsFromFile['PythonPath']
+}
+if (-not $PSBoundParameters.ContainsKey('MainConfigRootName') -and $settingsFromFile.ContainsKey('MainConfigRootName') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['MainConfigRootName'])) {
+    $MainConfigRootName = [string]$settingsFromFile['MainConfigRootName']
+}
+if (-not $PSBoundParameters.ContainsKey('ExtensionRootName') -and $settingsFromFile.ContainsKey('ExtensionRootName')) {
+    $ExtensionRootName = if ($null -eq $settingsFromFile['ExtensionRootName']) { '' } else { [string]$settingsFromFile['ExtensionRootName'] }
+}
+
 if ([string]::IsNullOrWhiteSpace($MainConfigRootName)) {
     $MainConfigRootName = Get-ConfigDumpDefaultMainConfigRootName
 }
@@ -180,7 +212,7 @@ else {
     $MainConfigRootName = $MainConfigRootName.Trim()
 }
 # Не передан → дефолт имени папки расширения; явная пустая строка → не считать dump расширением по имени.
-if (-not $PSBoundParameters.ContainsKey('ExtensionRootName')) {
+if (-not $PSBoundParameters.ContainsKey('ExtensionRootName') -and -not $settingsFromFile.ContainsKey('ExtensionRootName')) {
     $ExtensionRootName = Get-ConfigDumpDefaultExtensionRootName
 }
 else {

@@ -36,8 +36,8 @@ param(
     [Parameter(Mandatory = $false)]
     [string] $RepoRoot = '',
 
-    [Parameter(Mandatory = $true)]
-    [string] $DestRoot,
+    [Parameter(Mandatory = $false)]
+    [string] $DestRoot = '',
 
     [Parameter(Mandatory = $false)]
     [string] $Commit = 'HEAD',
@@ -73,19 +73,18 @@ $ErrorActionPreference = 'Stop'
 $moduleManifest = Join-Path -Path $PSScriptRoot -ChildPath 'lib\powershell\ConfigDump.psd1'
 Import-Module -Name $moduleManifest -Force
 
-if ([string]::IsNullOrWhiteSpace($MainConfigRootName)) {
-    $MainConfigRootName = Get-ConfigDumpDefaultMainConfigRootName
-}
-if (-not $PSBoundParameters.ContainsKey('ExtensionRootName')) {
-    $ExtensionRootName = Get-ConfigDumpDefaultExtensionRootName
-}
+# Незаданные параметры заполняем из user.settings.json (fallback; явные параметры приоритетнее).
+$splat = Merge-ConfigDumpSettingsIntoBoundParameters -BoundParameters $PSBoundParameters -SettingNames @(
+    'RepoRoot', 'DestRoot', 'Commit', 'Source', 'BatchSize', 'Python',
+    'MainConfigRootName', 'ExtensionRootName'
+) -AllowEmptySettings @('ExtensionRootName')
 
-$splat = @{}
-foreach ($key in @($PSBoundParameters.Keys)) {
-    $splat[$key] = $PSBoundParameters[$key]
+if ([string]::IsNullOrWhiteSpace([string]$splat['MainConfigRootName'])) {
+    $splat['MainConfigRootName'] = Get-ConfigDumpDefaultMainConfigRootName
 }
-$splat['MainConfigRootName'] = $MainConfigRootName
-$splat['ExtensionRootName'] = $ExtensionRootName
+if (-not $splat.ContainsKey('ExtensionRootName')) {
+    $splat['ExtensionRootName'] = Get-ConfigDumpDefaultExtensionRootName
+}
 
 $code = Invoke-SyncConfigDump @splat
 if ($null -eq $code) { $code = 0 }

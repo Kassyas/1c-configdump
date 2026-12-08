@@ -257,9 +257,11 @@ param(
     [string] $ExtensionRootName = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionSourceDir = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionName = '',
 
     [switch] $NoAutoExtension,
@@ -405,7 +407,7 @@ function Write-LoadConfigurationSessionTotalTiming {
 function Invoke-DesignerProcessWithTiming {
     param(
         [Parameter(Mandatory)][string]$FilePath,
-        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$ArgumentList,
         [Parameter(Mandatory)][string]$TimingLabel
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
