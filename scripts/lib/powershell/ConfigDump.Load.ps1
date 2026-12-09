@@ -257,9 +257,11 @@ param(
     [string] $ExtensionRootName = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionSourceDir = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
     [string] $ExtensionName = '',
 
     [switch] $NoAutoExtension,
@@ -405,7 +407,7 @@ function Write-LoadConfigurationSessionTotalTiming {
 function Invoke-DesignerProcessWithTiming {
     param(
         [Parameter(Mandatory)][string]$FilePath,
-        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$ArgumentList,
         [Parameter(Mandatory)][string]$TimingLabel
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -517,8 +519,21 @@ function Invoke-NormalizeDumpToLog {
     if (-not [string]::IsNullOrWhiteSpace($MainConfigurationReferenceRoot)) { $splat.MainConfigurationReferenceRoot = $MainConfigurationReferenceRoot }
     if (-not [string]::IsNullOrWhiteSpace($PythonPath)) { $splat.PythonPath = $PythonPath }
 
-    $stream = & $ScriptPath @splat 2>&1
-    
+    # Не подмешивать user.settings.json во вложенный Normalize (ConfigName/эталоны из UI).
+    $prevNoUserSettings = $env:CONFIGDUMP_NO_USER_SETTINGS
+    $env:CONFIGDUMP_NO_USER_SETTINGS = '1'
+    try {
+        $stream = & $ScriptPath @splat 2>&1
+    }
+    finally {
+        if ($null -eq $prevNoUserSettings) {
+            Remove-Item -LiteralPath 'Env:CONFIGDUMP_NO_USER_SETTINGS' -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:CONFIGDUMP_NO_USER_SETTINGS = $prevNoUserSettings
+        }
+    }
+
     foreach ($obj in $stream) {
         $s = $obj.ToString()
         Write-LogHost $s

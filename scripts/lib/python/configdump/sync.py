@@ -44,6 +44,7 @@ import argparse
 from typing import Optional
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1212,7 +1213,10 @@ def _ensure_configuration_xml(dump: Path) -> None:
     # Кастомный --extension-root: leaf ≠ дефолт «Расширение» — явно режим расширения.
     if EXTENSION_ROOT and dump.name == EXTENSION_ROOT:
         cmd.append("-AsConfigurationExtension")
-    subprocess.run(cmd, check=True)
+    env = os.environ.copy()
+    # Не подмешивать user.settings.json во вложенный Normalize из sync.
+    env["CONFIGDUMP_NO_USER_SETTINGS"] = "1"
+    subprocess.run(cmd, check=True, env=env)
 
 
 def _pull_dynamic_list_main_tables_from_git(
@@ -1317,7 +1321,9 @@ def _run_dependency_stubs_only(
                 str(main_configuration_root.resolve()),
             ]
         )
-    subprocess.run(cmd, check=True)
+    env = os.environ.copy()
+    env["CONFIGDUMP_NO_USER_SETTINGS"] = "1"
+    subprocess.run(cmd, check=True, env=env)
 
 
 def _pull_dependency_round(
