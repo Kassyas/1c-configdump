@@ -311,12 +311,37 @@ $moduleManifest = Join-Path -Path $PSScriptRoot -ChildPath 'lib\powershell\Confi
 Import-Module -Name $moduleManifest -Force
 
 # Незаданные параметры заполняем из user.settings.json (fallback; явные параметры приоритетнее).
+# Асимметричные suppress: -ListFile не блокирует SourceDir из JSON; -SourceDir режет ListFile/ArchivePath.
 $splat = Merge-ConfigDumpSettingsIntoBoundParameters -BoundParameters $PSBoundParameters -SettingNames @(
     'PathTo1C', 'InfobasePath', 'ServerConnection', 'SourceDir', 'ArchivePath',
     'ListFile', 'Format', 'LogFile', 'ReferenceConfigurationRoot', 'MainConfigurationReferenceRoot',
     'MainConfigRootName', 'ExtensionRootName', 'ExtensionSourceDir', 'ExtensionName',
     'PythonPath', 'DumpCfgOutPath', 'SessionLogPath'
-) -AllowEmptySettings @('ExtensionRootName')
+) -AllowEmptySettings @('ExtensionRootName') `
+    -SuppressSettingsWhenBound @{
+        SourceDir         = @('ArchivePath', 'ListFile')
+        ArchivePath       = @('SourceDir', 'ListFile')
+        ListFile          = @('ArchivePath')
+        Files             = @('ListFile', 'ArchivePath')
+        InfobasePath      = @('ServerConnection')
+        ServerConnection  = @('InfobasePath')
+    } `
+    -PathSettingNames @(
+        'PathTo1C', 'InfobasePath', 'SourceDir', 'ArchivePath', 'ListFile', 'LogFile',
+        'ReferenceConfigurationRoot', 'MainConfigurationReferenceRoot', 'ExtensionSourceDir',
+        'DumpCfgOutPath', 'SessionLogPath'
+    )
+
+# Полная загрузка из каталога без partial — Format из JSON не нужен.
+if (
+    $splat.ContainsKey('SourceDir') -and
+    -not [string]::IsNullOrWhiteSpace([string]$splat['SourceDir']) -and
+    -not $splat.ContainsKey('ListFile') -and
+    -not $splat.ContainsKey('Files') -and
+    -not $PSBoundParameters.ContainsKey('Format')
+) {
+    if ($splat.ContainsKey('Format')) { $splat.Remove('Format') }
+}
 
 $code = Invoke-LoadConfigurationFromFiles @splat
 if ($null -eq $code) { $code = 0 }

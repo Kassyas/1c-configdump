@@ -130,6 +130,9 @@ function Save-ConfigDumpSettings {
 # Явно переданные параметры (ключи $BoundParameters) имеют приоритет и не перезаписываются.
 # $AllowEmptySettings — ключи, для которых пустая строка из JSON считается осмысленным значением
 # (например ExtensionRootName = '' — «только основная КФ»). Для остальных пустое значение в JSON пропускается.
+# $SuppressSettingsWhenBound — hashtable: явный CLI-ключ → список ключей, которые не брать из JSON
+#   (асимметрия: SourceDir режет ListFile, но ListFile не режет SourceDir).
+# $PathSettingNames — пути из JSON; относительные резолвятся от корня пакета (не трогаем явный CLI).
 function Merge-ConfigDumpSettingsIntoBoundParameters {
     [CmdletBinding()]
     param(
@@ -138,15 +141,46 @@ function Merge-ConfigDumpSettingsIntoBoundParameters {
 
         [string[]] $SettingNames,
 
-        [string[]] $AllowEmptySettings = @()
+        [string[]] $AllowEmptySettings = @(),
+
+        [hashtable] $SuppressSettingsWhenBound = @{},
+
+        [string[]] $PathSettingNames = @()
     )
     $splat = @{}
     foreach ($k in @($BoundParameters.Keys)) {
         $splat[$k] = $BoundParameters[$k]
     }
+
+    $blockedFromSettings = @{}
+    foreach ($boundKey in @($SuppressSettingsWhenBound.Keys)) {
+        if (-not $BoundParameters.Contains($boundKey)) {
+            continue
+        }
+        # Пустая строка из UI (AllowEmpty) — не «явный выбор»: не режем альтернативу из JSON.
+        $boundVal = $BoundParameters[$boundKey]
+        if ($null -eq $boundVal) {
+            continue
+        }
+        if (($boundVal -is [string]) -and [string]::IsNullOrWhiteSpace([string]$boundVal)) {
+            continue
+        }
+        foreach ($blocked in @($SuppressSettingsWhenBound[$boundKey])) {
+            if (-not $BoundParameters.Contains($blocked)) {
+                $blockedFromSettings[$blocked] = $true
+            }
+        }
+    }
+
     $settings = Read-ConfigDumpSettings
+    $pathSet = @{}
+    foreach ($p in $PathSettingNames) { $pathSet[$p] = $true }
+
     foreach ($name in $SettingNames) {
         if ($splat.ContainsKey($name)) {
+            continue
+        }
+        if ($blockedFromSettings.ContainsKey($name)) {
             continue
         }
         if (-not $settings.Contains($name)) {
@@ -160,6 +194,9 @@ function Merge-ConfigDumpSettingsIntoBoundParameters {
         }
         if (-not $allowEmpty -and ($value -is [string]) -and [string]::IsNullOrWhiteSpace($value)) {
             continue
+        }
+        if ($pathSet.ContainsKey($name) -and ($value -is [string])) {
+            $value = Resolve-ConfigDumpSettingsPathValue -PathValue ([string]$value)
         }
         $splat[$name] = $value
     }

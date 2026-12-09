@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Точка входа CLI. Реализация: ConfigDump.Sync / python configdump.sync.
-    Обязателен -DestRoot. -RepoRoot обязателен, если toolkit не лежит внутри репозитория выгрузки.
+    -DestRoot можно не указывать, если он задан в scripts\lib\ui\user.settings.json.
+    -RepoRoot обязателен, если toolkit не лежит внутри репозитория выгрузки (или не указан в settings).
 
 .PARAMETER Mode
     Incremental | FullTree
@@ -75,9 +76,11 @@ Import-Module -Name $moduleManifest -Force
 
 # Незаданные параметры заполняем из user.settings.json (fallback; явные параметры приоритетнее).
 $splat = Merge-ConfigDumpSettingsIntoBoundParameters -BoundParameters $PSBoundParameters -SettingNames @(
-    'RepoRoot', 'DestRoot', 'Commit', 'Source', 'BatchSize', 'Python',
+    'RepoRoot', 'DestRoot', 'Commit', 'Source', 'Mode', 'BatchSize', 'Python',
     'MainConfigRootName', 'ExtensionRootName'
-) -AllowEmptySettings @('ExtensionRootName')
+) -AllowEmptySettings @('ExtensionRootName') `
+    -PathSettingNames @('RepoRoot', 'DestRoot')
+# Относительные CLI DestRoot/RepoRoot остаются от cwd; из JSON уже якорятся в Merge.
 
 if ([string]::IsNullOrWhiteSpace([string]$splat['MainConfigRootName'])) {
     $splat['MainConfigRootName'] = Get-ConfigDumpDefaultMainConfigRootName
