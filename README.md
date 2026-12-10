@@ -18,6 +18,7 @@
 ## Содержание
 
 - [Требования](#требования)
+- [Платформа 1С и версия формата выгрузки](#платформа-1с-и-версия-формата-выгрузки)
 - [Как устроены каталоги](#как-устроены-каталоги)
 - [Состав пакета](#состав-пакета)
 - [Установка](#установка)
@@ -43,7 +44,7 @@
 | ОС | Windows (пути, `1cv8.exe`, WPF-окно) |
 | Windows PowerShell | **5.1** (Desktop). Скрипты — UTF-8 с BOM; кириллица в путях поддерживается. PowerShell 7 не обязателен и не тестировался как основной |
 | Python | **3.9+** в `PATH` или полный путь к `python.exe`. Сторонние пакеты **не нужны** |
-| Платформа 1С | 8.3.x, установленный `1cv8.exe` (режим Конфигуратор / DESIGNER) |
+| Платформа 1С | **8.3.20–8.3.27** (форматы XML **2.13–2.20**, полная поддержка). Нужен `1cv8.exe` (режим Конфигуратор / DESIGNER). Подробнее — [ниже](#платформа-1с-и-версия-формата-выгрузки) |
 | git | Нужен для `Sync-ConfigDump` (коммит / рабочая копия) |
 
 Проверить окружение:
@@ -63,6 +64,72 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
 Либо запускайте с `-ExecutionPolicy Bypass` (так делает UI / `.cmd`).
+
+---
+
+## Платформа 1С и версия формата выгрузки
+
+Версия формата — атрибут `version` у корня XML (`MetaDataObject`, `ConfigDumpInfo` и др.). Её задаёт **платформа, которой выгружают**, а не режим совместимости конфигурации. Платформа **загружает** файлы только если их версия формата **≤** версии формата этой платформы (ИТС, раздел «Версии формата выгрузки»).
+
+### Поддержка toolkit
+
+| | Версия |
+|---|---|
+| **Полная поддержка форматов** | **2.13–2.20** (платформы **8.3.20–8.3.27**): генерация и repair по профилю формата |
+| **По умолчанию в шаблонах** | формат **2.20**, если версию не удалось определить из `PathTo1C` / файлов |
+| **Ниже 2.13 / 8.3.20** | не поддерживается |
+| **Выше 2.20 (в т.ч. 8.5 / 2.21)** | штамп из пути платформы учитывается; полный профиль 2.21+ не гарантируется |
+
+Профиль формата (эталон пустых/голых выгрузок платформы): набор свойств `Configuration.xml`, значения совместимости, `TypeReductionMode` / `LineNumberLength`, состав `UsedMobileApplicationFunctionalities`.
+
+При `Load-ConfigurationFromFiles` целевой формат берётся из релиза в `-PathTo1C`. Перед `/LoadConfigFromFiles` дерево XML приводится к профилю этой версии: штампы `version=`, вырезание свойств и mobile-функций новее цели, подстановка `CompatibilityMode` / `ConfigurationExtensionCompatibilityMode`.
+
+Явный приоритет выбора формата: `-DumpFormatVersion` → релиз `-PathTo1C` → штампы в файлах → умолчание.
+
+### Соответствие платформа → формат
+
+Источник: [ИТС](https://its.1c.ru/db/v8324doc#bookmark:dev:TI000001713) (таблица до 8.3.24) и дополнения по релизам 8.3.25–8.5 ([сводка](https://infostart.ru/1c/articles/2021256/)). Замеры пустых выгрузок: [cc-1c-skills §7](https://github.com/Nikolay-Shirokov/cc-1c-skills/blob/main/docs/1c-configuration-spec.md).
+
+| Платформа | Версия формата | В зоне поддержки toolkit |
+|---|---|---|
+| 8.3.6 | 1.0 | нет |
+| 8.3.7 | 2.0 | нет |
+| 8.3.8 | 2.1 | нет |
+| 8.3.9 (до .1850) | 2.2 | нет |
+| 8.3.9 (с .2033) | 2.3 | нет |
+| 8.3.10 | 2.4 | нет |
+| 8.3.11 | 2.5 | нет |
+| 8.3.12 | 2.6 | нет |
+| 8.3.13 | 2.7 | нет |
+| 8.3.14 | 2.8 | нет |
+| 8.3.15 | 2.9 | нет |
+| 8.3.16 | 2.9.1 | нет |
+| 8.3.17 | 2.10 | нет |
+| 8.3.18 | 2.11 | нет |
+| 8.3.19 | 2.12 | нет |
+| **8.3.20** | **2.13** | **да** |
+| 8.3.21 | 2.14 | да |
+| 8.3.22 | 2.15 | да |
+| 8.3.23 | 2.16 | да |
+| 8.3.24 | 2.17 | да |
+| 8.3.25 | 2.18 | да |
+| 8.3.26 | 2.19 | да |
+| **8.3.27** | **2.20** | **да** (умолчание шаблонов) |
+| 8.5.1–8.5.3 | 2.21 | ограниченно |
+
+### Профиль формата: что появляется по версиям
+
+Эталон: пустые выгрузки платформы. Код: `ConfigDump.FormatProfile.ps1` / `configdump.layout`.
+
+| С версии | Платформа | Изменения |
+|---|---|---|
+| 2.15 | 8.3.22 | `DefaultReportAppearanceTemplate`; mobile `Videoconferences` |
+| 2.16 | 8.3.23 | `DatabaseTablespacesUseMode`; mobile `NFC`, `DocumentScanning` |
+| 2.17 | 8.3.24 | `AllowedIncomingShareRequestTypes`; mobile `SpeechToText`, `Geofences`, `IncomingShareRequests`, … |
+| 2.18 | 8.3.25 | `TypeReductionMode`; mobile `TextToSpeech` |
+| 2.20 | 8.3.27 | `LineNumberLength` у табличных частей |
+
+Генерация нового `Configuration.xml` под формат также выставляет профиль совместимости пустой ИБ (`CompatibilityMode`, `InterfaceCompatibilityMode=Taxi`, `ModalityUseMode=DontUse` и т.д.).
 
 ---
 
@@ -231,7 +298,7 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 |---|---|
 | `-PathTo1C` | Полный путь к `1cv8.exe` |
 | `-InfobasePath` | Файловая ИБ (`/F`). Пусто — только `/S` |
-| `-ServerConnection` | Клиент-серверная ИБ (`/S`), напр. `srv\ib` |
+| `-ServerConnection` | Клиент-серверная ИБ (`/S`) |
 | `-SourceDir` | Каталог основной выгрузки (`Configuration.xml` в корне) |
 | `-ArchivePath` | ZIP вместо каталога (`-Archive`) |
 | `-MainConfigRootName` | Имя каталога основной КФ (поиск эталонов; по умолчанию `Конфигурация`) |
@@ -271,7 +338,7 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 |---|---|
 | `-DumpRoot` | Корень выгрузки |
 | `-ConfigName` / `-ConfigSynonym` | `Name` / синоним в `Configuration.xml` |
-| `-CompatibilityMode` | Напр. `Version8_3_27` |
+| `-CompatibilityMode` | Режим совместимости в Properties; пусто — по целевому формату |
 | `-SkipMove` | Только перезаписать `Configuration.xml` |
 | `-EnsureDependencyStubs` | Минимальные заглушки по ссылкам (каскад, по умолчанию 3 раунда) |
 | `-DependencyStubsOnly` | Только заглушки (так вызывает sync) |
@@ -316,7 +383,7 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 1. **Sync** — объекты из diff (или полное дерево) → `DestRoot`; корни очищаются от прошлого содержимого.
 2. **Добор зависимостей** — MainTable динамических списков, синтетические заглушки, опционально git-fallback.
 3. **Normalize** — актуальный `Configuration.xml` / `ChildObjects`.
-4. **Проверки** — ссылки `cfg:*`, `xr:Ref`, `MDObjectRef`, `QueryText`, `style:*` и namespace вида `d5p1:`.
+4. **Проверки** — ссылки `cfg:*`, `xr:Ref`, `MDObjectRef`, `QueryText`, `style:*` и namespace-префиксы current-config.
 5. **Load** — `/LoadConfigFromFiles` + `/DumpCfg`; при наличии расширения — то же для `.cfe`.
 
 ### Частичная загрузка
@@ -403,7 +470,7 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 
 ```powershell
 .\Normalize-ConfigurationDump.ps1 -DumpRoot "D:\Work\ConfigDumpOut\Конфигурация" `
-    -ConfigName "MyFragment" -CompatibilityMode "Version8_3_27"
+    -ConfigName "MyFragment"
 ```
 
 ---
@@ -414,13 +481,16 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 |---|---|
 | `Укажите -RepoRoot` | Задайте корень git-репозитория **выгрузки** (не каталог toolkit), либо положите toolkit внутрь репо, где есть папка основной КФ |
 | `FullTree: каталог расширения … отсутствует — пропуск` | Это не ошибка: в источнике нет папки расширения. Для sync только основной КФ можно сразу `-ExtensionRootName ""` |
-| `Код выхода: 1`, в логе `Неизвестное имя типа` | Не хватает объектов в `Configuration.xml`. `-DepsGitFallback`, заглушки (`Normalize -EnsureDependencyStubs`), проверьте префикс `cfg:` / `d5p1:` |
+| `Код выхода: 1`, в логе `Неизвестное имя типа` | Не хватает объектов в `Configuration.xml`. `-DepsGitFallback`, заглушки (`Normalize -EnsureDependencyStubs`), проверьте ссылки `cfg:` и namespace current-config |
 | `Задано одинаковое имя для реквизита и табличной части` | Обновите `metadata_checks.py` (учёт имён `TabularSection`) |
 | `Загрузка не должна менять принадлежность…` | Файлы поддержки в корне; по умолчанию удаляются. Оставить: `-KeepParentConfigurations` |
 | `Не найден Configuration.xml` | `Normalize-ConfigurationDump.ps1 -DumpRoot "<каталог>"` |
 | Расширение не загрузилось | Проверьте соседнюю папку / `-ExtensionSourceDir`, что папка непустая; `-ExtensionName` или `Properties/Name` в XML; не включён ли `-NoAutoExtension` / `-AllExtensions` |
 | Кракозябры в консоли | Запуск из Windows PowerShell 5.1, не из `cmd` |
 | `python не найден` | Полный путь в `-Python` / `-PythonPath` |
+| Python не открывает скрипт (путь обрезан по пробелу) | Toolkit/Python в пути с пробелами: Load экранирует argv; иначе перенесите toolkit в путь без пробелов |
+| Свойство XML «не входит в состав объекта метаданных» / неизвестно стандартному реквизиту | Выгрузка новее платформы Load. Укажите полный `-PathTo1C` с каталогом релиза в пути — Load приведёт формат. Минимум платформы: **8.3.20** |
+| `Неизвестная версия формата` | Файлы новее платформы. Загружайте на платформе не старше формата файлов или выгружайте исходники той же линейкой |
 | WorkingTree «пустой» | `-RepoRoot` указывает на `.git`; изменения реально незафиксированы и лежат под корнями выгрузки |
 | Файл `.cf` занят (ошибка 32) | `-DumpCfgUniqueName` или другой `-DumpCfgOutPath` |
 

@@ -70,7 +70,7 @@ function New-ConfigDumpPowerShellFileArgumentList {
             continue
         }
         $text = [string]$val
-        # Пустые значения: пропускаем, кроме AllowEmpty (например ExtensionRootName='').
+        # Пустые значения: пропускаем, кроме параметров с AllowEmpty.
         # Пустая строка попадёт в командную строку как "" через ConvertTo-ConfigDumpProcessCommandLine.
         if ($text.Length -eq 0) {
             if (-not $allowEmptySet.ContainsKey($key)) { continue }

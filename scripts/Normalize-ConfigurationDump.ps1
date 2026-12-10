@@ -21,7 +21,7 @@
     конфигуратора, /LoadConfigFromFiles).
 
 .PARAMETER DumpRoot
-    Корень выгрузки (например D:\Work\ConfigDumpOut\Конфигурация).
+    Корень иерархической выгрузки (каталог с Configuration.xml).
 
 .PARAMETER ConfigName
     Имя конфигурации в генерируемом Configuration.xml.
@@ -30,7 +30,7 @@
     Синоним (простая одна строка ru) для Configuration.xml.
 
 .PARAMETER CompatibilityMode
-    Режим совместимости в Properties (по умолчанию Version8_3_27).
+    Режим совместимости в Properties. Пусто / по умолчанию — по целевой версии формата.
 
 .PARAMETER AsConfigurationExtension
     В корневом Configuration.xml записать свойства расширения (ObjectBelonging, ConfigurationExtensionPurpose,
@@ -67,7 +67,7 @@
     KeepMappingToExtendedConfigurationObjectsByIDs.
 
 .PARAMETER ReferenceConfigurationRoot
-    Необязательный корень полной выгрузки того же типа (например каталог «Конфигурация» из репозитория).
+    Необязательный корень полной выгрузки того же типа (эталон для заглушек).
     Если указан, при создании заглушек Document/Catalog из эталона подмешиваются только те TabularSection и реквизиты,
     которые фигурируют во фрагменте по DataPath (остальное не тянется); типы ссылок без объекта в дампе — xs:string.
 
@@ -115,6 +115,15 @@ param(
     [Parameter(Mandatory = $false)]
     [string] $CompatibilityMode = "Version8_3_27",
 
+    # Версия формата XML (MetaDataObject/@version). Пусто — из PathTo1C, иначе из файлов, иначе значение по умолчанию.
+    # См. Get-ConfigDumpFormatVersionForPlatformRelease / Resolve-ConfigDumpFormatVersionFrom1CPath.
+    [Parameter(Mandatory = $false)]
+    [string] $DumpFormatVersion = '',
+
+    # Путь к 1cv8.exe: если DumpFormatVersion не задан, формат берётся из релиза платформы в пути.
+    [Parameter(Mandatory = $false)]
+    [string] $PathTo1C = '',
+
     [switch] $SkipMove,
 
     [switch] $EnsureDependencyStubs,
@@ -125,7 +134,7 @@ param(
     # Восстановить RegisterRecords в Document.xml выгрузки по эталону (только регистры, уже присутствующие во фрагменте).
     [switch] $RepairDocumentRegisterRecordsOnly,
 
-    # Полная выгрузка того же корня (например из git: …/Конфигурация) — для синтетических Document: скопировать TabularSection из Documents/<Имя>.xml с новыми UUID.
+    # Полная выгрузка того же корня (эталон) — для синтетических Document: скопировать TabularSection из эталонного Document.xml с новыми UUID.
     [Parameter(Mandatory = $false)]
     [string] $ReferenceConfigurationRoot = '',
 
@@ -196,6 +205,12 @@ if (Test-ConfigDumpShouldApplyUserSettings -Invocation $MyInvocation) {
     if (-not $PSBoundParameters.ContainsKey('CompatibilityMode') -and $settingsFromFile.ContainsKey('CompatibilityMode') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['CompatibilityMode'])) {
         $CompatibilityMode = [string]$settingsFromFile['CompatibilityMode']
     }
+    if (-not $PSBoundParameters.ContainsKey('DumpFormatVersion') -and $settingsFromFile.ContainsKey('DumpFormatVersion') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['DumpFormatVersion'])) {
+        $DumpFormatVersion = [string]$settingsFromFile['DumpFormatVersion']
+    }
+    if (-not $PSBoundParameters.ContainsKey('PathTo1C') -and $settingsFromFile.ContainsKey('PathTo1C') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['PathTo1C'])) {
+        $PathTo1C = Resolve-ConfigDumpSettingsPathValue -PathValue ([string]$settingsFromFile['PathTo1C'])
+    }
     if (-not $PSBoundParameters.ContainsKey('PythonPath') -and $settingsFromFile.ContainsKey('PythonPath') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['PythonPath'])) {
         $PythonPath = [string]$settingsFromFile['PythonPath']
     }
@@ -222,6 +237,37 @@ else {
 }
 $script:MainConfigRootName = $MainConfigRootName
 $script:ExtensionRootName = $ExtensionRootName
+
+# Версия формата выгрузки для генерируемых XML (заглушки / Configuration.xml).
+# Приоритет: явный DumpFormatVersion → релиз платформы из PathTo1C → штампы в файлах → умолчание.
+if ([string]::IsNullOrWhiteSpace($DumpFormatVersion) -and -not [string]::IsNullOrWhiteSpace($PathTo1C)) {
+    $DumpFormatVersion = Resolve-ConfigDumpFormatVersionFrom1CPath -PathTo1C $PathTo1C
+}
+if ([string]::IsNullOrWhiteSpace($DumpFormatVersion)) {
+    $DumpRootForFmt = if (-not [string]::IsNullOrWhiteSpace($DumpRoot)) {
+        try { [System.IO.Path]::GetFullPath($DumpRoot) } catch { $DumpRoot }
+    } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($DumpRootForFmt)) {
+        $DumpFormatVersion = Find-ConfigDumpFormatVersionInDumpRoot -DumpRootFull $DumpRootForFmt
+    }
+}
+if ([string]::IsNullOrWhiteSpace($DumpFormatVersion)) {
+    $DumpFormatVersion = Get-ConfigDumpDefaultDumpFormatVersion
+}
+else {
+    $DumpFormatVersion = $DumpFormatVersion.Trim()
+}
+$script:DumpFormatVersion = $DumpFormatVersion
+
+$script:FormatProfile = Get-ConfigDumpFormatProfileDefaults -DumpFormatVersion $DumpFormatVersion
+# CompatibilityMode по умолчанию — из профиля формата, если параметр не задан явно.
+if (-not $PSBoundParameters.ContainsKey('CompatibilityMode') -and -not ($settingsFromFile.ContainsKey('CompatibilityMode') -and -not [string]::IsNullOrWhiteSpace([string]$settingsFromFile['CompatibilityMode']))) {
+    $CompatibilityMode = [string]$script:FormatProfile.CompatibilityMode
+}
+Write-Host ("DumpFormatVersion={0}; CompatibilityMode={1} (profile {2}–{3})" -f $script:DumpFormatVersion, $CompatibilityMode, (Get-ConfigDumpSupportedDumpFormatVersionRange).Min, (Get-ConfigDumpSupportedDumpFormatVersionRange).Max) -ForegroundColor DarkGray
+if (-not (Test-ConfigDumpFormatVersionSupported -DumpFormatVersion $script:DumpFormatVersion)) {
+    Write-Warning ("Формат {0} вне проверенного диапазона toolkit {1}–{2}; генерация/repair по ближайшим правилам профиля." -f $script:DumpFormatVersion, (Get-ConfigDumpSupportedDumpFormatVersionRange).Min, (Get-ConfigDumpSupportedDumpFormatVersionRange).Max)
+}
 
 # Тип элемента метаданных (имя тега под MetaDataObject) -> каталог выгрузки конфигурации
 $script:MdTypeToFolder = @{
@@ -683,7 +729,7 @@ function Expand-MetadataReferencesInText {
         $t, $nm = Split-LeadingMdTypeAndName $m.Groups[1].Value.Trim()
         if ($t -and $nm) { Add-MetadataPairToTable -Tbl $IntoTable -MdTag $t -ObjName $nm }
     }
-    # cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config (напр. d5p1:EnumRef.Имя).
+    # cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config у ссылок на типы.
     $rxCfg = [regex]'(?:cfg|d\d+p\d+):(\w+)\.(\w+)'
     foreach ($m in $rxCfg.Matches($Text)) {
         $p = $m.Groups[1].Value
@@ -798,10 +844,15 @@ function Get-RequiredMetadataPairsFromXmlFiles {
 }
 
 function Get-MetaDataObjectFileHeader {
-    return @'
+    $ver = if (-not [string]::IsNullOrWhiteSpace($script:DumpFormatVersion)) {
+        $script:DumpFormatVersion
+    } else {
+        Get-ConfigDumpDefaultDumpFormatVersion
+    }
+    return @"
 <?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
-'@
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="$ver">
+"@
 }
 
 function New-StubGuidList {
@@ -2931,6 +2982,7 @@ function Write-SyntheticMetadataStub {
     }
     $utf8Bom = New-Object System.Text.UTF8Encoding $true
     if ($PSCmdlet.ShouldProcess($dstXml, "Записать синтетическую заглушку $MdTag.$ObjName")) {
+        $body = Convert-ConfigDumpXmlToFormatVersion -XmlText $body -DumpFormatVersion $script:DumpFormatVersion
         [System.IO.File]::WriteAllText($dstXml, $body, $utf8Bom)
     }
     if ($MdTag -eq 'CommonModule') {
@@ -3015,7 +3067,7 @@ function Get-ResolvedDescriptorList {
     $sw.Stop()
     Write-Verbose "Get-ResolvedDescriptorList: прочитано xml: $($descriptors.Count), отброшено без MetaDataObject: $nFiltered, время: $($sw.ElapsedMilliseconds) мс."
     
-    # Имя объекта не уникально между типами метаданных (напр. Constant.X и FunctionalOption.X — разные объекты).
+    # Имя объекта не уникально между типами метаданных (один leaf у разных MdType — разные объекты).
     $grouped = $descriptors | Group-Object -Property MdType, Name
     $resolved = [System.Collections.Generic.List[object]]::new()
     foreach ($g in $grouped) {
@@ -3465,22 +3517,41 @@ if ($isExtensionDump -and -not $ForceNewConfigurationIdentity -and (Test-Path -L
     }
 }
 
-$metaObjectOpen = @'
-<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
-'@
+$metaObjectOpen = (Get-MetaDataObjectFileHeader).TrimEnd()
+
+# Свойства корня Configuration — по профилю целевого формата (эталон пустой ИБ).
+$cfgFmt = $script:DumpFormatVersion
+$fmtProfile = if ($script:FormatProfile) { $script:FormatProfile } else { Get-ConfigDumpFormatProfileDefaults -DumpFormatVersion $cfgFmt }
+$lineDefaultReportAppearance = ''
+if ($fmtProfile.IncludeDefaultReportAppearanceTemplate) {
+    $lineDefaultReportAppearance = "`t`t`t<DefaultReportAppearanceTemplate/>`r`n"
+}
+$lineAllowedIncomingShare = ''
+if ($fmtProfile.IncludeAllowedIncomingShareRequestTypes) {
+    $lineAllowedIncomingShare = "`t`t`t<AllowedIncomingShareRequestTypes/>`r`n"
+}
+$lineDatabaseTablespaces = ''
+if ($fmtProfile.IncludeDatabaseTablespacesUseMode) {
+    $dbMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.DatabaseTablespacesUseMode)
+    $lineDatabaseTablespaces = "`t`t`t<DatabaseTablespacesUseMode>$dbMode</DatabaseTablespacesUseMode>`r`n"
+}
+$extCompatMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.ConfigurationExtensionCompatibilityMode)
+$interfaceCompatMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.InterfaceCompatibilityMode)
+$modalityUseMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.ModalityUseMode)
+$syncCallUseMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.SynchronousPlatformExtensionAndAddInCallUseMode)
+$compatModeEsc = [System.Security.SecurityElement]::Escape($CompatibilityMode)
 
 if ($preservedExtensionRoot) {
     Write-Host 'Configuration.xml: preserve extension root (uuid, InternalInfo, Properties); refresh ChildObjects only.'
-    $cfgXml = $metaObjectOpen.TrimEnd() + "`r`n" + "`t<Configuration uuid=""$presExtUuid"">`r`n" + $presExtInternalInfo + "`r`n" + $presExtProperties + "`r`n" + "`t`t<ChildObjects>`r`n" + $childXml + "`r`n" + "`t`t</ChildObjects>`r`n" + "`t</Configuration>`r`n" + '</MetaDataObject>' + "`r`n"
+    $cfgXml = $metaObjectOpen + "`r`n" + "`t<Configuration uuid=""$presExtUuid"">`r`n" + $presExtInternalInfo + "`r`n" + $presExtProperties + "`r`n" + "`t`t<ChildObjects>`r`n" + $childXml + "`r`n" + "`t`t</ChildObjects>`r`n" + "`t</Configuration>`r`n" + '</MetaDataObject>' + "`r`n"
+    $cfgXml = Convert-ConfigDumpXmlToFormatVersion -XmlText $cfgXml -DumpFormatVersion $cfgFmt
 }
 else {
     if ($isExtensionDump -and -not $ForceNewConfigurationIdentity -and (Test-Path -LiteralPath $cfgPath)) {
         Write-Warning "Extension dump: existing Configuration.xml not fully parsed (uuid/InternalInfo/Properties); generating new root (ConfigName=$ConfigName)."
     }
     $cfgXml = @"
-<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+$metaObjectOpen
 	<Configuration uuid="$newCfgUuid">
 		<InternalInfo>
 			<xr:ContainedObject>
@@ -3522,7 +3593,7 @@ $extObjectBelongingLine			<Name>$([System.Security.SecurityElement]::Escape($Con
 			</Synonym>
 			<Comment/>
 $extPurposeAndMappingLines			<NamePrefix/>
-			<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>
+			<ConfigurationExtensionCompatibilityMode>$extCompatMode</ConfigurationExtensionCompatibilityMode>
 			<DefaultRunMode>ManagedApplication</DefaultRunMode>
 			<UsePurposes>
 				<v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value>
@@ -3546,19 +3617,17 @@ $extPurposeAndMappingLines			<NamePrefix/>
 			<DefaultReportForm/>
 			<DefaultReportVariantForm/>
 			<DefaultReportSettingsForm/>
-			<DefaultReportAppearanceTemplate/>
-			<DefaultDynamicListSettingsForm/>
+$lineDefaultReportAppearance			<DefaultDynamicListSettingsForm/>
 			<DefaultSearchForm/>
 			<DefaultDataHistoryChangeHistoryForm/>
 			<DefaultDataHistoryVersionDataForm/>
 			<DefaultDataHistoryVersionDifferencesForm/>
 			<DefaultCollaborationSystemUsersChoiceForm/>
 			<RequiredMobileApplicationPermissions/>
-			<UsedMobileApplicationFunctionalities/>
+$(Get-ConfigDumpFormatUsedMobileApplicationFunctionalitiesXml -DumpFormatVersion $cfgFmt)
 			<StandaloneConfigurationRestrictionRoles/>
 			<MobileApplicationURLs/>
-			<AllowedIncomingShareRequestTypes/>
-			<MainClientApplicationWindowMode>Normal</MainClientApplicationWindowMode>
+$lineAllowedIncomingShare			<MainClientApplicationWindowMode>Normal</MainClientApplicationWindowMode>
 			<DefaultInterface/>
 			<DefaultStyle/>
 $defaultLangLine
@@ -3569,11 +3638,10 @@ $defaultLangLine
 			<ConfigurationInformationAddress/>
 			<DataLockControlMode>Managed</DataLockControlMode>
 			<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>
-			<ModalityUseMode>UseWithWarnings</ModalityUseMode>
-			<SynchronousPlatformExtensionAndAddInCallUseMode>Use</SynchronousPlatformExtensionAndAddInCallUseMode>
-			<InterfaceCompatibilityMode>TaxiEnableVersion8_2</InterfaceCompatibilityMode>
-			<DatabaseTablespacesUseMode>DontUse</DatabaseTablespacesUseMode>
-			<CompatibilityMode>$([System.Security.SecurityElement]::Escape($CompatibilityMode))</CompatibilityMode>
+			<ModalityUseMode>$modalityUseMode</ModalityUseMode>
+			<SynchronousPlatformExtensionAndAddInCallUseMode>$syncCallUseMode</SynchronousPlatformExtensionAndAddInCallUseMode>
+			<InterfaceCompatibilityMode>$interfaceCompatMode</InterfaceCompatibilityMode>
+$lineDatabaseTablespaces			<CompatibilityMode>$compatModeEsc</CompatibilityMode>
 			<DefaultConstantsForm/>
 		</Properties>
 		<ChildObjects>

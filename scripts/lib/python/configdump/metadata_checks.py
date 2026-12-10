@@ -7,6 +7,13 @@ import uuid
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from .layout import (
+    DEFAULT_DUMP_FORMAT_VERSION,
+    detect_dump_format_version,
+    format_version_from_xml_head,
+    standard_attribute_type_reduction_line,
+)
+
 
 # Элементы стиля платформы (style:…) — не требуют StyleItem в метаданных конфигурации.
 PLATFORM_BUILTIN_STYLE_ITEMS = frozenset(
@@ -179,7 +186,7 @@ def get_child_keys(dump_root: Path) -> set[str]:
 def collect_missing_dependencies(dump_root: Path, child_keys: set[str]) -> list[str]:
     missing = set()
     # cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config,
-    # которым платформа пишет типы в части выгрузок (напр. d5p1:EnumRef.Имя).
+    # которым платформа пишет типы в части выгрузок (префикс вида dNNpNN:).
     rx_cfg = re.compile(r"(?:cfg|d\d+p\d+):(\w+)\.(\w+)")
     rx_ref = re.compile(r"<xr:Ref>\s*([^<]+?)\s*</xr:Ref>")
     q_prefixes = "|".join(re.escape(k) for k in QUERY_PREFIX_TO_TAG.keys())
@@ -1564,7 +1571,12 @@ def _collect_cht_predefined_ref_names(dump_root: Path) -> dict[str, set[str]]:
     return needed
 
 
-def _write_minimal_cht_predefined(pred_path: Path, item_names: set[str], type_inner: str) -> None:
+def _write_minimal_cht_predefined(
+    pred_path: Path,
+    item_names: set[str],
+    type_inner: str,
+    dump_root: Path | None = None,
+) -> None:
     items: list[str] = []
     for name in sorted(item_names):
         items.append(
@@ -1576,6 +1588,11 @@ def _write_minimal_cht_predefined(pred_path: Path, item_names: set[str], type_in
             "\t\t<IsFolder>false</IsFolder>\n"
             "\t</Item>"
         )
+    # …/ChartsOfCharacteristicTypes/<Name>/Ext/Predefined.xml → dump_root = parents[3]
+    root_for_fmt = dump_root
+    if root_for_fmt is None:
+        root_for_fmt = pred_path.parents[3] if len(pred_path.parents) >= 4 else pred_path.parent
+    fmt = detect_dump_format_version(root_for_fmt)
     text = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<PredefinedData xmlns="http://v8.1c.ru/8.3/xcf/predef" '
@@ -1583,7 +1600,7 @@ def _write_minimal_cht_predefined(pred_path: Path, item_names: set[str], type_in
         'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
         'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
         'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
-        'xsi:type="PlanOfCharacteristicKindPredefinedItems" version="2.20">\n'
+        f'xsi:type="PlanOfCharacteristicKindPredefinedItems" version="{fmt}">\n'
         + "\n".join(items)
         + "\n</PredefinedData>\n"
     )
@@ -1635,7 +1652,9 @@ def _align_cht_predefined_with_plan_type(
                 )
             )
         if not pred.is_file():
-            _write_minimal_cht_predefined(pred, needed[xml_path.stem], _CHT_PREDEFINED_STRING_TYPE)
+            _write_minimal_cht_predefined(
+                pred, needed[xml_path.stem], _CHT_PREDEFINED_STRING_TYPE, dump_root=dump_root
+            )
             done.append(f"предопрПВХсозд:{pred.relative_to(dump_root).as_posix()}")
             continue
         try:
@@ -1986,34 +2005,37 @@ _STANDARD_ATTRS_BY_MD_TAG: dict[str, frozenset[str]] = {
     ),
 }
 
-_STD_ATTR_MINIMAL = """\t\t\t\t<xr:StandardAttribute name="{name}">
-\t\t\t\t\t<xr:LinkByType/>
-\t\t\t\t\t<xr:FillChecking>DontCheck</xr:FillChecking>
-\t\t\t\t\t<xr:MultiLine>false</xr:MultiLine>
-\t\t\t\t\t<xr:FillFromFillingValue>false</xr:FillFromFillingValue>
-\t\t\t\t\t<xr:CreateOnInput>Auto</xr:CreateOnInput>
-\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>
-\t\t\t\t\t<xr:MaxValue xsi:nil="true"/>
-\t\t\t\t\t<xr:ToolTip/>
-\t\t\t\t\t<xr:ExtendedEdit>false</xr:ExtendedEdit>
-\t\t\t\t\t<xr:Format/>
-\t\t\t\t\t<xr:ChoiceForm/>
-\t\t\t\t\t<xr:QuickChoice>Auto</xr:QuickChoice>
-\t\t\t\t\t<xr:ChoiceHistoryOnInput>Auto</xr:ChoiceHistoryOnInput>
-\t\t\t\t\t<xr:EditFormat/>
-\t\t\t\t\t<xr:PasswordMode>false</xr:PasswordMode>
-\t\t\t\t\t<xr:DataHistory>Use</xr:DataHistory>
-\t\t\t\t\t<xr:MarkNegatives>false</xr:MarkNegatives>
-\t\t\t\t\t<xr:MinValue xsi:nil="true"/>
-\t\t\t\t\t<xr:Synonym/>
-\t\t\t\t\t<xr:Comment/>
-\t\t\t\t\t<xr:FullTextSearch>Use</xr:FullTextSearch>
-\t\t\t\t\t<xr:ChoiceParameterLinks/>
-\t\t\t\t\t<xr:FillValue xsi:nil="true"/>
-\t\t\t\t\t<xr:Mask/>
-\t\t\t\t\t<xr:ChoiceParameters/>
-\t\t\t\t</xr:StandardAttribute>
-"""
+def _std_attr_minimal(name: str, dump_format_version: str = DEFAULT_DUMP_FORMAT_VERSION) -> str:
+    trm = standard_attribute_type_reduction_line(dump_format_version)
+    return (
+        f'\t\t\t\t<xr:StandardAttribute name="{name}">\n'
+        "\t\t\t\t\t<xr:LinkByType/>\n"
+        "\t\t\t\t\t<xr:FillChecking>DontCheck</xr:FillChecking>\n"
+        "\t\t\t\t\t<xr:MultiLine>false</xr:MultiLine>\n"
+        "\t\t\t\t\t<xr:FillFromFillingValue>false</xr:FillFromFillingValue>\n"
+        "\t\t\t\t\t<xr:CreateOnInput>Auto</xr:CreateOnInput>\n"
+        f"{trm}"
+        '\t\t\t\t\t<xr:MaxValue xsi:nil="true"/>\n'
+        "\t\t\t\t\t<xr:ToolTip/>\n"
+        "\t\t\t\t\t<xr:ExtendedEdit>false</xr:ExtendedEdit>\n"
+        "\t\t\t\t\t<xr:Format/>\n"
+        "\t\t\t\t\t<xr:ChoiceForm/>\n"
+        "\t\t\t\t\t<xr:QuickChoice>Auto</xr:QuickChoice>\n"
+        "\t\t\t\t\t<xr:ChoiceHistoryOnInput>Auto</xr:ChoiceHistoryOnInput>\n"
+        "\t\t\t\t\t<xr:EditFormat/>\n"
+        "\t\t\t\t\t<xr:PasswordMode>false</xr:PasswordMode>\n"
+        "\t\t\t\t\t<xr:DataHistory>Use</xr:DataHistory>\n"
+        "\t\t\t\t\t<xr:MarkNegatives>false</xr:MarkNegatives>\n"
+        '\t\t\t\t\t<xr:MinValue xsi:nil="true"/>\n'
+        "\t\t\t\t\t<xr:Synonym/>\n"
+        "\t\t\t\t\t<xr:Comment/>\n"
+        "\t\t\t\t\t<xr:FullTextSearch>Use</xr:FullTextSearch>\n"
+        "\t\t\t\t\t<xr:ChoiceParameterLinks/>\n"
+        '\t\t\t\t\t<xr:FillValue xsi:nil="true"/>\n'
+        "\t\t\t\t\t<xr:Mask/>\n"
+        "\t\t\t\t\t<xr:ChoiceParameters/>\n"
+        "\t\t\t\t</xr:StandardAttribute>\n"
+    )
 
 
 def collect_dynamic_list_main_table_pairs(dump_root: Path) -> set[tuple[str, str]]:
@@ -3121,7 +3143,9 @@ def _ensure_standard_attribute(text: str, std_name: str, ref_texts: list[str]) -
         if block:
             break
     if not block:
-        block = _STD_ATTR_MINIMAL.format(name=std_name)
+        # Версию формата — из MetaDataObject/@version (не <?xml version="1.0"?>).
+        fmt = format_version_from_xml_head(text) or DEFAULT_DUMP_FORMAT_VERSION
+        block = _std_attr_minimal(std_name, fmt)
     if "<StandardAttributes>" in text:
         return text.replace(
             "</StandardAttributes>",
@@ -3483,7 +3507,7 @@ def pull_dynamic_list_main_table_bundles(
 
         # Как для основной КФ: урезанный MainTable из эталона основной — в выгрузку основной.
         # Наличие Forms/ у Adopted в расширении НЕ отменяет добор реквизитов в основную КФ
-        # (иначе ManualQuery расширения не видит НомерСчета и т.п.).
+        # (иначе запросы расширения к основной таблице не видят нужные поля).
         # Полный документ с ТЧ (full_docs) minimize не затираем.
         if extension_mode and main_ref_xml is not None and main_ref_xml.is_file():
             main_dst = main_dump / folder / f"{name}.xml"

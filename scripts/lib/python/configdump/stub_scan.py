@@ -98,7 +98,7 @@ _RX_QUERY = re.compile(rf"(?<![\w])({_q_prefixes})\.([\wА-Яа-я]+)") if _q_pr
 _RX_MAIN_TABLE = re.compile(r"<MainTable>\s*([^<]+?)\s*</MainTable>")
 _RX_DYNAMIC_LIST_OPEN = re.compile(r'xsi:type\s*=\s*"DynamicList"', re.IGNORECASE)
 _RX_QUERY_TEXT_IN_CHUNK = re.compile(r"<QueryText>(.*?)</QueryText>", re.DOTALL)
-# cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config (напр. d5p1:EnumRef.Имя).
+# cfg: — стандартный префикс; dNNpNN: — namespace-префикс current-config у ссылок на типы.
 _RX_CFG = re.compile(r"(?:cfg|d\d+p\d+):(\w+)\.(\w+)")
 _RX_MD_PATTERNS = (
     re.compile(r'xsi:type="xr:MDObjectRef">\s*([^<]+?)\s*<'),

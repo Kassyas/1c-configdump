@@ -65,7 +65,7 @@ $script:ScriptsRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRo
     Файловая информационная база (/F). Укажите пустую строку (-InfobasePath ''), если нужен только /S.
 
 .PARAMETER ServerConnection
-    Строка подключения клиент-серверной ИБ (/S), например "srv\ib".
+    Строка подключения клиент-серверной ИБ (/S).
 
 .PARAMETER SourceDir
     Каталог с выгрузкой конфигурации в файлах (иерархический формат). Не используется вместе с -ArchivePath.
@@ -518,6 +518,12 @@ function Invoke-NormalizeDumpToLog {
     if (-not [string]::IsNullOrWhiteSpace($ReferenceConfigurationRoot)) { $splat.ReferenceConfigurationRoot = $ReferenceConfigurationRoot }
     if (-not [string]::IsNullOrWhiteSpace($MainConfigurationReferenceRoot)) { $splat.MainConfigurationReferenceRoot = $MainConfigurationReferenceRoot }
     if (-not [string]::IsNullOrWhiteSpace($PythonPath)) { $splat.PythonPath = $PythonPath }
+    if (-not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+        $splat.DumpFormatVersion = $script:ResolvedDumpFormatVersion
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:ResolvedCompatibilityMode)) {
+        $splat.CompatibilityMode = $script:ResolvedCompatibilityMode
+    }
 
     # Не подмешивать user.settings.json во вложенный Normalize (ConfigName/эталоны из UI).
     $prevNoUserSettings = $env:CONFIGDUMP_NO_USER_SETTINGS
@@ -682,7 +688,7 @@ function Invoke-PythonMetadataChecks {
         }
     }
     if (-not $script:ResolvedPythonPath) {
-        throw "Не найден рабочий интерпретатор Python. Укажите корректный -PythonPath, например C:\Python311\python.exe"
+        throw "Не найден рабочий интерпретатор Python. Укажите корректный -PythonPath (полный путь к интерпретатору)."
     }
 
     # Windows PowerShell 5.1 декодирует stdout/stderr внешних процессов в OEM (CP866), а Python пишет UTF-8 → «кракозябры».
@@ -700,8 +706,11 @@ function Invoke-PythonMetadataChecks {
         if (-not [string]::IsNullOrWhiteSpace($TimingLabel)) {
             $swPy = [System.Diagnostics.Stopwatch]::StartNew()
         }
+        # PS 5.1: массив в -ArgumentList не кавычит аргументы с пробелами.
+        $pyArgList = @($tool) + @($Arguments)
+        $pyCmdLine = ConvertTo-ConfigDumpProcessCommandLine -ArgumentList $pyArgList
         $proc = Start-Process -FilePath $script:ResolvedPythonPath `
-            -ArgumentList (@($tool) + $Arguments) `
+            -ArgumentList $pyCmdLine `
             -Wait -PassThru -NoNewWindow `
             -RedirectStandardOutput $tmpOut `
             -RedirectStandardError $tmpErr
@@ -752,9 +761,9 @@ function Invoke-PythonMetadataChecks {
 
 Это не сбой интерпретатора Python: в XML выгрузки есть ссылки (cfg:* / xr:Ref / QueryText), для которых нет соответствующего объекта в Configuration.xml (ChildObjects).
 
-Частые причины: на диске неполная выгрузка (например после инкрементальной синхронизации без полного дерева) или урезанный фрагмент конфигурации.
+Частые причины: на диске неполная выгрузка (инкремент без полного дерева) или урезанный фрагмент конфигурации.
 
-Что сделать: полностью выкладывать каталог выгрузки (например Sync-ConfigDump -Mode FullTree), либо -EnsureDependenciesIfMissing, либо при загрузке в ИБ с уже полной метаданной базой — -SkipDependencyChecks.
+Что сделать: выложить полный каталог выгрузки (Sync -Mode FullTree), либо -EnsureDependenciesIfMissing, либо при загрузке в ИБ с уже полной метаданной базой — -SkipDependencyChecks.
 "@
             throw "Проверка зависимостей выгрузки не пройдена (код $code).$details$hint"
         }
@@ -1189,6 +1198,17 @@ else {
     $script:ResolvedExtensionRootName = if ($null -eq $ExtensionRootName) { '' } else { $ExtensionRootName.Trim() }
 }
 
+# Версия формата XML и CompatibilityMode — по релизу платформы из PathTo1C.
+$script:ResolvedDumpFormatVersion = Resolve-ConfigDumpFormatVersionFrom1CPath -PathTo1C $PathTo1C
+if ([string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+    $script:ResolvedDumpFormatVersion = Get-ConfigDumpDefaultDumpFormatVersion
+}
+$script:ResolvedCompatibilityMode = Resolve-ConfigDumpCompatibilityModeFrom1CPath -PathTo1C $PathTo1C
+if ([string]::IsNullOrWhiteSpace($script:ResolvedCompatibilityMode)) {
+    $script:ResolvedCompatibilityMode = Get-ConfigDumpCompatibilityModeForFormatVersion -DumpFormatVersion $script:ResolvedDumpFormatVersion
+}
+Write-LogHost ("Целевой формат выгрузки: {0} (CompatibilityMode={1})" -f $script:ResolvedDumpFormatVersion, $script:ResolvedCompatibilityMode) -ForegroundColor DarkCyan
+
 $SourceDirFull = $null
 $autoExtensionDirFull = $null
 $script:AutoExtensionDirFull = $null
@@ -1591,6 +1611,24 @@ if ($LogFile) {
 
 if ($Visible) {
     $null = $argList.Add("/Visible")
+}
+
+# Привести выгрузку к профилю целевого формата (штамп, свойства, mobile, CompatibilityMode).
+if ($hasDir -and -not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+    $swFmt = [System.Diagnostics.Stopwatch]::StartNew()
+    $nMain = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $SourceDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion
+    $nExt = 0
+    if ($autoExtensionDirFull) {
+        $nExt = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $autoExtensionDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion
+    }
+    $swFmt.Stop()
+    Write-LogHost (
+        "[TIMING] Repair format→{0}: {1} s; файлов изменено: основная={2}, расширение={3}" -f
+        $script:ResolvedDumpFormatVersion,
+        ([math]::Round($swFmt.Elapsed.TotalSeconds, 2)),
+        $nMain,
+        $nExt
+    ) -ForegroundColor DarkCyan
 }
 
 Complete-LoadConfigurationPreflightTiming

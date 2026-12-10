@@ -7,16 +7,22 @@
 function Get-XrStandardAttributeCommon {
     param(
         [Parameter(Mandatory)][string]$Name,
-        [string]$FillChecking = 'DontCheck'
+        [string]$FillChecking = 'DontCheck',
+        [string]$TypeReductionMode = 'TransformValues'
     )
+    # Свойства, ограниченные версией формата, — только если целевой формат их допускает.
+    $fmt = if ($script:DumpFormatVersion) { [string]$script:DumpFormatVersion } else { Get-ConfigDumpDefaultDumpFormatVersion }
+    $trmLine = ''
+    if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'TypeReductionMode') {
+        $trmLine = "`r`n`t`t`t`t`t<xr:TypeReductionMode>$TypeReductionMode</xr:TypeReductionMode>"
+    }
     @"
 				<xr:StandardAttribute name="$Name">
 					<xr:LinkByType/>
 					<xr:FillChecking>$FillChecking</xr:FillChecking>
 					<xr:MultiLine>false</xr:MultiLine>
 					<xr:FillFromFillingValue>false</xr:FillFromFillingValue>
-					<xr:CreateOnInput>Auto</xr:CreateOnInput>
-					<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>
+					<xr:CreateOnInput>Auto</xr:CreateOnInput>$trmLine
 					<xr:MaxValue xsi:nil="true"/>
 					<xr:ToolTip/>
 					<xr:ExtendedEdit>false</xr:ExtendedEdit>
@@ -248,6 +254,11 @@ $syn
 "@
         }
         'Subsystem' {
+            $fmtSub = if ($script:DumpFormatVersion) { [string]$script:DumpFormatVersion } else { Get-ConfigDumpDefaultDumpFormatVersion }
+            $useOneCmd = ''
+            if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmtSub -PropertyName 'UseOneCommand') {
+                $useOneCmd = "`r`n`t`t`t<UseOneCommand>false</UseOneCommand>"
+            }
             return @"
 $hdr
 	<Subsystem uuid="$($g[0])">
@@ -256,8 +267,7 @@ $hdr
 $syn
 			<Comment/>
 			<IncludeHelpInContents>false</IncludeHelpInContents>
-			<IncludeInCommandInterface>false</IncludeInCommandInterface>
-			<UseOneCommand>false</UseOneCommand>
+			<IncludeInCommandInterface>false</IncludeInCommandInterface>$useOneCmd
 			<Explanation/>
 			<Picture/>
 			<Content/>
@@ -1110,6 +1120,11 @@ $std
 				</Properties>
 			</Resource>
 "@
+            $fmtIR = if ($script:DumpFormatVersion) { [string]$script:DumpFormatVersion } else { Get-ConfigDumpDefaultDumpFormatVersion }
+            $trmDim = ''
+            if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmtIR -PropertyName 'TypeReductionMode') {
+                $trmDim = "`r`n`t`t`t`t`t<TypeReductionMode>TransformValues</TypeReductionMode>"
+            }
             $dim = @"
 			<Dimension uuid="$($g[21])">
 				<Properties>
@@ -1154,8 +1169,7 @@ $std
 					<DenyIncompleteValues>false</DenyIncompleteValues>
 					<Indexing>DontIndex</Indexing>
 					<FullTextSearch>Use</FullTextSearch>
-					<DataHistory>Use</DataHistory>
-					<TypeReductionMode>TransformValues</TypeReductionMode>
+					<DataHistory>Use</DataHistory>$trmDim
 				</Properties>
 			</Dimension>
 "@

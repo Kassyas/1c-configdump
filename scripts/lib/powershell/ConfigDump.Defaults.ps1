@@ -95,3 +95,209 @@ function Resolve-ConfigDumpSettingsPathValue {
     $anchor = Get-ConfigDumpPackageRoot
     return [System.IO.Path]::GetFullPath((Join-Path -Path $anchor -ChildPath $trimmed))
 }
+
+# Версия формата XML-выгрузки (атрибут version у MetaDataObject). По умолчанию — актуальная линейка toolkit.
+function Get-ConfigDumpDefaultDumpFormatVersion {
+    [CmdletBinding()]
+    param()
+    return '2.20'
+}
+
+# Нижняя поддерживаемая платформа toolkit (минор релиза 8.3.N). Ниже — дельты свойств формата не описаны.
+# Документация: README.md «Платформа 1С и версия формата выгрузки».
+function Get-ConfigDumpMinimumSupportedPlatformMinor {
+    [CmdletBinding()]
+    param()
+    return 20
+}
+
+function Get-ConfigDumpMinimumSupportedDumpFormatVersion {
+    [CmdletBinding()]
+    param()
+    return (Get-ConfigDumpFormatVersionForPlatformRelease -PlatformMinor (Get-ConfigDumpMinimumSupportedPlatformMinor))
+}
+
+# Соответствие платформы 8.3.N → версия формата выгрузки (ИТС / замеры).
+function Get-ConfigDumpFormatVersionForPlatformRelease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int] $PlatformMinor
+    )
+    $map = @{
+        10 = '2.4'; 11 = '2.5'; 12 = '2.6'; 13 = '2.7'; 14 = '2.8'; 15 = '2.9'
+        16 = '2.9.1'; 17 = '2.10'; 18 = '2.11'; 19 = '2.12'; 20 = '2.13'
+        21 = '2.14'; 22 = '2.15'; 23 = '2.16'; 24 = '2.17'; 25 = '2.18'
+        26 = '2.19'; 27 = '2.20'
+    }
+    if ($map.ContainsKey($PlatformMinor)) {
+        return [string]$map[$PlatformMinor]
+    }
+    if ($PlatformMinor -ge 28) {
+        return '2.21'
+    }
+    return (Get-ConfigDumpDefaultDumpFormatVersion)
+}
+
+# Из пути к 1cv8.exe (каталог релиза платформы в пути) — версия формата выгрузки.
+function Resolve-ConfigDumpFormatVersionFrom1CPath {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string] $PathTo1C
+    )
+    if ([string]::IsNullOrWhiteSpace($PathTo1C)) {
+        return ''
+    }
+    if ($PathTo1C -match '(?i)[/\\]8\.5(?:\.|/|\\)') {
+        return '2.21'
+    }
+    if ($PathTo1C -match '(?i)[/\\]8\.3\.(\d+)(?:\.\d+)?[/\\]') {
+        return (Get-ConfigDumpFormatVersionForPlatformRelease -PlatformMinor ([int]$Matches[1]))
+    }
+    return ''
+}
+
+# Достаёт version= корня выгрузки из фрагмента XML (не <?xml version="1.0"?>).
+function Get-ConfigDumpFormatVersionFromXmlHead {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string] $XmlHead
+    )
+    if ([string]::IsNullOrWhiteSpace($XmlHead)) {
+        return ''
+    }
+    if ($XmlHead -match '<MetaDataObject\b[^>]*\bversion="([0-9]+(?:\.[0-9]+){1,2})"') {
+        return $Matches[1]
+    }
+    if ($XmlHead -match '<ConfigDumpInfo\b[^>]*\bversion="([0-9]+(?:\.[0-9]+){1,2})"') {
+        return $Matches[1]
+    }
+    if ($XmlHead -match '<PredefinedData\b[^>]*\bversion="([0-9]+(?:\.[0-9]+){1,2})"') {
+        return $Matches[1]
+    }
+    # Любой version= кроме декларации XML.
+    foreach ($m in [regex]::Matches($XmlHead, '(?<!<\?xml )version="([0-9]+(?:\.[0-9]+){1,2})"')) {
+        $v = $m.Groups[1].Value
+        if ($v -ne '1.0') {
+            return $v
+        }
+    }
+    return ''
+}
+
+# Запасной вариант без PathTo1C: наиболее частый MetaDataObject/@version в XML выгрузки.
+# Предпочтительнее Resolve-ConfigDumpFormatVersionFrom1CPath (формат задаёт релиз платформы).
+function Find-ConfigDumpFormatVersionInDumpRoot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $DumpRootFull,
+        [int] $MaxFiles = 40
+    )
+    if (-not (Test-Path -LiteralPath $DumpRootFull -PathType Container)) {
+        return ''
+    }
+    $counts = @{}
+    $n = 0
+    foreach ($f in [System.IO.Directory]::EnumerateFiles($DumpRootFull, '*.xml', [System.IO.SearchOption]::AllDirectories)) {
+        if ($n -ge $MaxFiles) { break }
+        $n++
+        try {
+            $head = ''
+            $fs = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $buf = New-Object byte[] 4096
+                $read = $fs.Read($buf, 0, $buf.Length)
+                $head = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+            }
+            finally { $fs.Dispose() }
+        }
+        catch { continue }
+        $v = Get-ConfigDumpFormatVersionFromXmlHead -XmlHead $head
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        if (-not $counts.ContainsKey($v)) { $counts[$v] = 0 }
+        $counts[$v] = [int]$counts[$v] + 1
+    }
+    if ($counts.Count -eq 0) { return '' }
+    return [string](@($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key)
+}
+
+# Сравнение версий формата («2.9.1», «2.20»).
+function Test-ConfigDumpFormatVersionAtLeast {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string] $Current,
+        [Parameter(Mandatory = $true)][string] $Minimum
+    )
+    $parse = {
+        param([string]$s)
+        $parts = @($s.Split('.') | ForEach-Object { [int]$_ })
+        while ($parts.Count -lt 3) { $parts += 0 }
+        return ,$parts
+    }
+    $a = & $parse $Current
+    $b = & $parse $Minimum
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($a[$i] -gt $b[$i]) { return $true }
+        if ($a[$i] -lt $b[$i]) { return $false }
+    }
+    return $true
+}
+
+# CompatibilityMode / ConfigurationExtensionCompatibilityMode из минора платформы 8.3.N.
+function Get-ConfigDumpCompatibilityModeForPlatformRelease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int] $PlatformMinor
+    )
+    return ("Version8_3_{0}" -f $PlatformMinor)
+}
+
+function Resolve-ConfigDumpCompatibilityModeFrom1CPath {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string] $PathTo1C
+    )
+    if ([string]::IsNullOrWhiteSpace($PathTo1C)) {
+        return ''
+    }
+    if ($PathTo1C -match '(?i)[/\\]8\.5\.(\d+)(?:\.\d+)?[/\\]') {
+        return ("Version8_5_{0}" -f [int]$Matches[1])
+    }
+    if ($PathTo1C -match '(?i)[/\\]8\.5(?:[/\\]|$)') {
+        return 'Version8_5_1'
+    }
+    if ($PathTo1C -match '(?i)[/\\]8\.3\.(\d+)(?:\.\d+)?[/\\]') {
+        return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$Matches[1]))
+    }
+    return ''
+}
+
+# Обратная карта формат → CompatibilityMode (для генерируемого Configuration.xml).
+function Get-ConfigDumpCompatibilityModeForFormatVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $DumpFormatVersion
+    )
+    $fmt = $DumpFormatVersion.Trim()
+    if ($fmt -eq '2.21' -or (Test-ConfigDumpFormatVersionAtLeast -Current $fmt -Minimum '2.21')) {
+        return 'Version8_5_1'
+    }
+    $rev = @{
+        '2.4' = 10; '2.5' = 11; '2.6' = 12; '2.7' = 13; '2.8' = 14; '2.9' = 15
+        '2.9.1' = 16; '2.10' = 17; '2.11' = 18; '2.12' = 19; '2.13' = 20
+        '2.14' = 21; '2.15' = 22; '2.16' = 23; '2.17' = 24; '2.18' = 25
+        '2.19' = 26; '2.20' = 27
+    }
+    if ($rev.ContainsKey($fmt)) {
+        return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$rev[$fmt]))
+    }
+    return 'Version8_3_27'
+}
+
+# Профили формата 2.13–2.20 (свойства, mobile, Convert/Repair).
+. (Join-Path -Path $PSScriptRoot -ChildPath 'ConfigDump.FormatProfile.ps1')

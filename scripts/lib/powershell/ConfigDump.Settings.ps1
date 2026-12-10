@@ -39,6 +39,7 @@ function Get-ConfigDumpDefaultSettings {
         ConfigName                    = 'FragmentConfiguration'
         ConfigSynonym                 = 'Фрагмент конфигурации'
         CompatibilityMode             = 'Version8_3_27'
+        DumpFormatVersion             = ''
         DependencyStubCascadeMaxRounds = 3
         Format                        = 'Hierarchical'
         Mode                          = 'Incremental'
@@ -52,7 +53,7 @@ function Get-ConfigDumpSettingDefinitions {
     @(
         @{ Name = 'PathTo1C'; Kind = 'pathFile'; Title = '1cv8.exe'; Description = 'Полный путь к платформе 1С (конфигуратор).' }
         @{ Name = 'InfobasePath'; Kind = 'pathDir'; Title = 'Файловая ИБ (/F)'; Description = 'Каталог файловой информационной базы. Пустая строка — если используется только серверная строка /S.' }
-        @{ Name = 'ServerConnection'; Kind = 'string'; Title = 'Серверная ИБ (/S)'; Description = 'Строка подключения клиент-серверной базы, например srv\ib.' }
+        @{ Name = 'ServerConnection'; Kind = 'string'; Title = 'Серверная ИБ (/S)'; Description = 'Строка подключения клиент-серверной базы (/S).' }
         @{ Name = 'DestRoot'; Kind = 'pathDir'; Title = 'Каталог назначения'; Description = 'Куда копируется выгрузка (внутри — каталоги MainConfigRootName и ExtensionRootName).' }
         @{ Name = 'SourceDir'; Kind = 'pathDir'; Title = 'Каталог загрузки в конфигуратор'; Description = 'Иерархическая выгрузка основной конфигурации (Configuration.xml). Обычно DestRoot\<MainConfigRootName>.' }
         @{ Name = 'DumpRoot'; Kind = 'pathDir'; Title = 'Корень выгрузки (нормализация)'; Description = 'Каталог, который обрабатывает Normalize-ConfigurationDump.' }
@@ -74,7 +75,8 @@ function Get-ConfigDumpSettingDefinitions {
         @{ Name = 'MainConfigurationReferenceRoot'; Kind = 'pathDir'; Title = 'Эталон основной КФ'; Description = 'Для расширения: соседняя Конфигурация как второй эталон.' }
         @{ Name = 'ConfigName'; Kind = 'string'; Title = 'Имя фрагмента'; Description = 'Name в генерируемом Configuration.xml при нормализации.' }
         @{ Name = 'ConfigSynonym'; Kind = 'string'; Title = 'Синоним фрагмента'; Description = 'Синоним (строка ru) в Configuration.xml.' }
-        @{ Name = 'CompatibilityMode'; Kind = 'string'; Title = 'Режим совместимости'; Description = 'Properties CompatibilityMode, например Version8_3_27.' }
+        @{ Name = 'CompatibilityMode'; Kind = 'string'; Title = 'Режим совместимости'; Description = 'Properties CompatibilityMode. Пусто при Load — из PathTo1C.' }
+        @{ Name = 'DumpFormatVersion'; Kind = 'string'; Title = 'Версия формата XML'; Description = 'MetaDataObject/@version. Пусто — из релиза PathTo1C; иначе из штампов в файлах.' }
         @{ Name = 'DependencyStubCascadeMaxRounds'; Kind = 'int'; Title = 'Раундов каскада заглушек'; Description = 'Сколько проходов EnsureDependencyStubs (1–20, по умолчанию 3).' }
         @{ Name = 'Format'; Kind = 'choice'; Title = 'Формат частичной загрузки'; Description = 'Hierarchical или Plain — только вместе с -Files / -ListFile.'; Choices = @('Hierarchical', 'Plain') }
         @{ Name = 'Mode'; Kind = 'choice'; Title = 'Режим синхронизации'; Description = 'Incremental — объекты из diff; FullTree — полная замена корней (расширение опционально).'; Choices = @('Incremental', 'FullTree') }
@@ -151,7 +153,7 @@ function Test-ConfigDumpDictionaryKey {
 # Заполняет незаданные параметры CLI значениями из user.settings.json (fallback для консольных скриптов).
 # Явно переданные параметры (ключи $BoundParameters) имеют приоритет и не перезаписываются.
 # $AllowEmptySettings — ключи, для которых пустая строка из JSON считается осмысленным значением
-# (например ExtensionRootName = '' — «только основная КФ»). Для остальных пустое значение в JSON пропускается.
+# (AllowEmpty: пустая строка в JSON — осознанное значение, в т.ч. отключение автопоиска расширения). Для остальных пустое значение в JSON пропускается.
 # $SuppressSettingsWhenBound — hashtable: явный CLI-ключ → список ключей, которые не брать из JSON
 #   (асимметрия: SourceDir режет ListFile, но ListFile не режет SourceDir).
 # $PathSettingNames — пути из JSON; относительные резолвятся от корня пакета (не трогаем явный CLI).

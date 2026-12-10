@@ -55,8 +55,10 @@ from pathlib import Path
 
 from .layout import (
     SCRIPTS_DIR as _SCRIPTS_DIR,
+    DEFAULT_DUMP_FORMAT_VERSION,
     DEFAULT_MAIN_CONFIG_ROOT,
     DEFAULT_EXTENSION_ROOT,
+    detect_dump_format_version,
 )
 
 # Журнал аварийного добора (--deps-git-fallback) для типов со штатной синтетической заглушкой
@@ -683,12 +685,14 @@ def write_subsystem_patches(
         src_xml = _read_source_text(repo, anc, commit=commit, worktree=worktree)
         if src_xml is None:
             top_name = Path(anc).name[:-4] if anc.endswith(".xml") else Path(anc).name
+            fmt = detect_dump_format_version(dest) if dest.is_dir() else DEFAULT_DUMP_FORMAT_VERSION
             src_xml = (
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
                 '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" '
                 'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
                 'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
-                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">\n'
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                f'version="{fmt}">\n'
                 '\t<Subsystem uuid="00000000-0000-0000-0000-000000000000">\n'
                 f"\t\t<Properties>\n\t\t\t<Name>{top_name}</Name>\n"
                 "\t\t\t<Content/>\n\t\t</Properties>\n"
@@ -747,8 +751,8 @@ def _expand_to_bundle_paths(
     for c in candidates:
         if _path_exists_in_source(repo, c, commit=commit, worktree=worktree):
             out.append(c)
-    if not out:
-        return [rel_path]
+    # Rename/delete: в diff есть старый путь, в дереве коммита его уже нет —
+    # не отдавать в git archive (иначе exit 128 «did not match any files»).
     return out
 
 
@@ -765,6 +769,8 @@ def _collect_archive_paths(
             continue
         for ap in _expand_to_bundle_paths(repo, norm, commit=commit, worktree=worktree):
             if ap.endswith("ConfigDumpInfo.xml") or ap.endswith("Configuration.xml"):
+                continue
+            if not _path_exists_in_source(repo, ap, commit=commit, worktree=worktree):
                 continue
             if ap not in seen:
                 seen.add(ap)
@@ -892,7 +898,7 @@ def _resolve_manifest_refresh(
     """
     При пустом diff: обновить объекты из manifest.
     Возвращает (archive_paths для копирования, актуальный список bundle keys).
-    Ключи вне текущих CONFIG_ROOTS (напр. отключённое расширение) удаляются из DestRoot и manifest.
+    Ключи вне текущих CONFIG_ROOTS (корень, отключённый в этом запуске) удаляются из DestRoot и manifest.
     """
     bundles = _read_manifest_bundles(dest)
     if not bundles:

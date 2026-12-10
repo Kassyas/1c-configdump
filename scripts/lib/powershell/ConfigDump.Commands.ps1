@@ -90,11 +90,11 @@ function Get-ConfigDumpLoadParameterSet {
 function Get-ConfigDumpNormalizeParameterSet {
     param([string] $Preset = '')
     $list = New-Object System.Collections.Generic.List[object]
-    $list.Add((New-ConfigDumpUiParam -Name 'DumpRoot' -Kind 'pathDir' -Title 'Корень выгрузки' -Description 'Каталог фрагмента (например ConfigDumpOut\Конфигурация).')) | Out-Null
+    $list.Add((New-ConfigDumpUiParam -Name 'DumpRoot' -Kind 'pathDir' -Title 'Корень выгрузки' -Description 'Каталог фрагмента иерархической выгрузки (корень с Configuration.xml).')) | Out-Null
     if ($Preset -eq 'full' -or $Preset -eq '') {
         $list.Add((New-ConfigDumpUiParam -Name 'ConfigName' -Kind 'string' -Title 'Имя конфигурации' -Description 'Name в генерируемом Configuration.xml.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'ConfigSynonym' -Kind 'string' -Title 'Синоним' -Description 'Одна строка ru в Properties.')) | Out-Null
-        $list.Add((New-ConfigDumpUiParam -Name 'CompatibilityMode' -Kind 'string' -Title 'Режим совместимости' -Description 'Например Version8_3_27.')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'CompatibilityMode' -Kind 'string' -Title 'Режим совместимости' -Description 'Значение Properties CompatibilityMode; пусто — из целевой платформы / формата.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'SkipMove' -Kind 'switch' -Title 'Не переносить файлы' -Description 'Только записать Configuration.xml по текущему расположению объектов.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'EnsureDependencyStubs' -Kind 'switch' -Title 'Синтетические заглушки' -Description 'Создать минимальные *.xml для ссылок cfg:* / xr:Ref, которых нет в выгрузке (каскад раундов).')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'DependencyStubsOnly' -Kind 'switch' -Title 'Только заглушки' -Description 'Заглушки без переноса объектов и без перезаписи Configuration.xml. Так вызывает синхронизация (pull-deps).')) | Out-Null
