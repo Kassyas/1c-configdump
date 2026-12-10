@@ -114,7 +114,7 @@ function Save-ConfigDumpSettings {
     $defaults = Get-ConfigDumpDefaultSettings
     $ordered = [ordered]@{}
     foreach ($key in @($defaults.Keys)) {
-        if ($Settings.Contains($key)) {
+        if (Test-ConfigDumpDictionaryKey -Dictionary $Settings -Key $key) {
             $ordered[$key] = $Settings[$key]
         }
         else {
@@ -124,6 +124,28 @@ function Save-ConfigDumpSettings {
     $json = $ordered | ConvertTo-Json -Depth 4
     $utf8Bom = New-Object System.Text.UTF8Encoding $true
     [System.IO.File]::WriteAllText($path, $json + [Environment]::NewLine, $utf8Bom)
+}
+
+# Универсальная проверка ключа для разных типов словарей (PS 5.1):
+#   $PSBoundParameters — PSBoundParametersDictionary (generic Dictionary): IDictionary.Contains реализован
+#     явно и PowerShell его не видит, а ContainsKey есть;
+#   [ordered]@{} — OrderedDictionary: наоборот, есть Contains, но нет ContainsKey;
+#   @{} — Hashtable: есть оба.
+function Test-ConfigDumpDictionaryKey {
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary] $Dictionary,
+        [Parameter(Mandatory = $true)][string] $Key
+    )
+    $contains = $Dictionary.GetType().GetMethod(
+        'Contains',
+        [System.Reflection.BindingFlags]'Public,NonPublic,Instance',
+        $null,
+        [type[]]@([object]),
+        $null)
+    if ($null -ne $contains) {
+        return [bool]$contains.Invoke($Dictionary, @([object]$Key))
+    }
+    return [bool]$Dictionary.ContainsKey($Key)
 }
 
 # Заполняет незаданные параметры CLI значениями из user.settings.json (fallback для консольных скриптов).
@@ -154,7 +176,7 @@ function Merge-ConfigDumpSettingsIntoBoundParameters {
 
     $blockedFromSettings = @{}
     foreach ($boundKey in @($SuppressSettingsWhenBound.Keys)) {
-        if (-not $BoundParameters.Contains($boundKey)) {
+        if (-not (Test-ConfigDumpDictionaryKey -Dictionary $BoundParameters -Key $boundKey)) {
             continue
         }
         # Пустая строка из UI (AllowEmpty) — не «явный выбор»: не режем альтернативу из JSON.
@@ -166,7 +188,7 @@ function Merge-ConfigDumpSettingsIntoBoundParameters {
             continue
         }
         foreach ($blocked in @($SuppressSettingsWhenBound[$boundKey])) {
-            if (-not $BoundParameters.Contains($blocked)) {
+            if (-not (Test-ConfigDumpDictionaryKey -Dictionary $BoundParameters -Key $blocked)) {
                 $blockedFromSettings[$blocked] = $true
             }
         }
@@ -183,7 +205,7 @@ function Merge-ConfigDumpSettingsIntoBoundParameters {
         if ($blockedFromSettings.ContainsKey($name)) {
             continue
         }
-        if (-not $settings.Contains($name)) {
+        if (-not (Test-ConfigDumpDictionaryKey -Dictionary $settings -Key $name)) {
             continue
         }
         $value = $settings[$name]
