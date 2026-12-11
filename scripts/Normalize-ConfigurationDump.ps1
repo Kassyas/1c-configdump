@@ -3523,15 +3523,15 @@ $metaObjectOpen = (Get-MetaDataObjectFileHeader).TrimEnd()
 $cfgFmt = $script:DumpFormatVersion
 $fmtProfile = if ($script:FormatProfile) { $script:FormatProfile } else { Get-ConfigDumpFormatProfileDefaults -DumpFormatVersion $cfgFmt }
 $lineDefaultReportAppearance = ''
-if ($fmtProfile.IncludeDefaultReportAppearanceTemplate) {
+if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $cfgFmt -PropertyName 'DefaultReportAppearanceTemplate') {
     $lineDefaultReportAppearance = "`t`t`t<DefaultReportAppearanceTemplate/>`r`n"
 }
 $lineAllowedIncomingShare = ''
-if ($fmtProfile.IncludeAllowedIncomingShareRequestTypes) {
+if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $cfgFmt -PropertyName 'AllowedIncomingShareRequestTypes') {
     $lineAllowedIncomingShare = "`t`t`t<AllowedIncomingShareRequestTypes/>`r`n"
 }
 $lineDatabaseTablespaces = ''
-if ($fmtProfile.IncludeDatabaseTablespacesUseMode) {
+if (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $cfgFmt -PropertyName 'DatabaseTablespacesUseMode') {
     $dbMode = [System.Security.SecurityElement]::Escape([string]$fmtProfile.DatabaseTablespacesUseMode)
     $lineDatabaseTablespaces = "`t`t`t<DatabaseTablespacesUseMode>$dbMode</DatabaseTablespacesUseMode>`r`n"
 }

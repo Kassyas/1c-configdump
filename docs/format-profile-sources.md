@@ -11,6 +11,12 @@
 
 При конфликте **побеждает golden**; исключение фиксируется в allowlist (пример: `SpeechToText`).
 
+## Реестр версий
+
+Единственный перечень поддерживаемых форматов — `supportedVersions` в allowlist. Extract копирует его в `format-profile.json` и из этого списка считает `supportedRange` и `platformMinorByFormat`: для формата `2.N` минор платформы 8.3 равен `N + 7` (2.13 → 20, 2.20 → 27). `ConfigDump.Defaults.ps1` для этих версий читает карту из профиля. Форматы ниже 2.13 в профиль не входят и остаются захардкожены в Defaults; формат 2.21+ (платформа 8.5) туда же не выводится.
+
+Объектные теги вне `Configuration.xml`, которые extract берёт в профиль, задаются `trackedObjectTags` в allowlist.
+
 ## Область strip
 
 `propertyMinVersion` и `mobileFunctionalityMinVersion` — карты «имя → минимальная версия» для гейтов генерации. Понижение формата читает `propertyStripRules` и `mobileStripRules`: у правила есть `role` и `parentLocalName`. Свойство конфигурации дополнительно имеет `ownerLocalName` = `Configuration`.

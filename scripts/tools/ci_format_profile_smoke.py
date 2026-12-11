@@ -600,8 +600,16 @@ def _smoke_detect_and_convert() -> None:
     )
 
     profile = load_format_profile()
+    versions = profile.get("supportedVersions")
+    assert isinstance(versions, list) and versions
     assert profile["supportedRange"]["min"] == "2.13"
     assert profile["supportedRange"]["max"] == "2.20"
+    assert versions[0] == profile["supportedRange"]["min"]
+    assert versions[-1] == profile["supportedRange"]["max"]
+    minors = profile.get("platformMinorByFormat") or {}
+    assert set(minors) == set(versions)
+    for ver in versions:
+        assert minors[ver] == int(ver.split(".")[1]) + 7
     assert profile["propertyMinVersion"]["UseOneCommand"] == "2.14"
     assert profile["propertyMinVersion"]["Caption"] == "2.21"
     assert "SpeechToText" in profile["mobileFunctionalityMinVersion"]

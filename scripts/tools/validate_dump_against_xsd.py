@@ -25,7 +25,6 @@ PROFILE_PATH = REPO / "scripts" / "lib" / "format-profile.json"
 ALLOWLIST_PATH = REPO / "scripts" / "lib" / "format-profile-allowlist.json"
 XS = "{http://www.w3.org/2001/XMLSchema}"
 MD_NS = "{http://v8.1c.ru/8.3/MDClasses}"
-VERSIONS = ("2.13", "2.14", "2.15", "2.16", "2.17", "2.18", "2.19", "2.20")
 MD_XSD_NAME = "v8.1c.ru-8.3-MDClasses.xsd"
 DEFAULT_DOCUMENT_SUBSETS = (
     "cf-empty-infobase",
@@ -44,6 +43,25 @@ SAFE_PARSER = etree.XMLParser(
 
 def _load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def supported_versions(profile: dict) -> tuple[str, ...]:
+    """Версии из format-profile.json (реестр), не из литерала в валидаторе."""
+    raw = profile.get("supportedVersions")
+    if not isinstance(raw, list) or not raw:
+        raise SystemExit(
+            "format-profile.json has no supportedVersions "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    versions: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise SystemExit(
+                f"format-profile.json supportedVersions has invalid entry {item!r}"
+            )
+        versions.append(item)
+    versions.sort(key=lambda v: tuple(int(x) for x in v.split(".")))
+    return tuple(versions)
 
 
 def _parse(path: Path) -> etree._ElementTree:
@@ -370,15 +388,16 @@ def main() -> int:
         return 1
     allow = _load_json(ALLOWLIST_PATH)
     profile = _load_json(PROFILE_PATH)
+    versions = supported_versions(profile)
 
     errors: list[str] = []
     if args.mode in ("all", "schema"):
-        errors.extend(check_schema_compile(VERSIONS))
+        errors.extend(check_schema_compile(versions))
     if args.mode in ("all", "admissibility"):
-        errors.extend(check_admissibility(VERSIONS, allow, profile))
+        errors.extend(check_admissibility(versions, allow, profile))
     if args.mode in ("all", "document"):
-        errors.extend(check_compatibility_mode_enum_gap(VERSIONS, allow))
-        errors.extend(check_documents(VERSIONS, allow))
+        errors.extend(check_compatibility_mode_enum_gap(versions, allow))
+        errors.extend(check_documents(versions, allow))
 
     if errors:
         print("validate_dump_against_xsd: FAIL", file=sys.stderr)

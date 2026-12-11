@@ -16,8 +16,9 @@ GOLDEN_ROOT = REPO_ROOT / "testdata" / "golden" / "format"
 ALLOWLIST_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile-allowlist.json"
 OUT_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile.json"
 
-VERSIONS = ("2.13", "2.14", "2.15", "2.16", "2.17", "2.18", "2.19", "2.20")
-GENERATOR_VERSION = 2
+GENERATOR_VERSION = 3
+# Формат 2.N на линейке 8.3 → платформа 8.3.(N+7): 2.13→20 … 2.20→27.
+_PLATFORM_MINOR_OFFSET = 7
 
 # Неуникальные local-name. Правило без ownerLocalName запрещено (то же множество в layout.py и FormatProfile.ps1).
 _AMBIGUOUS_PROPERTY_NAMES = frozenset({"Caption", "ShortCaption", "ClientApplicationTheme"})
@@ -82,26 +83,7 @@ _CONFIG_BASELINE_SKIP = {
     "KeepMappingToExtendedConfigurationObjectsByIDs",
 }
 
-# Object-level tags we track across bare/object-nodes trees (beyond Configuration).
-_TRACKED_OBJECT_TAGS = {
-    "UseOneCommand",
-    "TypeReductionMode",
-    "LineNumberLength",
-    "AdditionalIndexes",
-    "BinaryDataStorageMode",
-    "BinaryDataBlockStorageUseMode",
-    "BinaryDataStorageLocationUse",
-    "DefaultReportAppearanceTemplate",
-    "DatabaseTablespacesUseMode",
-    "AllowedIncomingShareRequestTypes",
-}
-
 _LOCAL = re.compile(r"}?([A-Za-z_][A-Za-z0-9_]*)$")
-_MOBILE_NAME = re.compile(
-    r"<(?:[A-Za-z0-9_]+:)?functionality>\s*"
-    r"<(?:[A-Za-z0-9_]+:)?functionality>\s*([A-Za-z0-9_]+)\s*</",
-    re.S,
-)
 
 
 def _local(tag: str) -> str:
@@ -118,6 +100,83 @@ def _parse_ver(v: str) -> tuple[int, ...]:
 
 def _min_ver(a: str, b: str) -> str:
     return a if _parse_ver(a) <= _parse_ver(b) else b
+
+
+def _supported_versions(allow: dict) -> list[str]:
+    """Единственный перечень версий — allowlist; range и карта платформы считаются из него."""
+    raw = allow.get("supportedVersions")
+    if not isinstance(raw, list) or not raw:
+        raise SystemExit(
+            "format-profile-allowlist.json: supportedVersions must be a non-empty list"
+        )
+    versions: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise SystemExit(
+                "format-profile-allowlist.json: supportedVersions entries must be non-empty strings"
+            )
+        ver = item.strip()
+        if ver in seen:
+            raise SystemExit(f"duplicate supported version {ver}")
+        seen.add(ver)
+        versions.append(ver)
+    versions.sort(key=_parse_ver)
+    return versions
+
+
+def _assert_golden_versions(versions: list[str]) -> None:
+    if not GOLDEN_ROOT.is_dir():
+        raise SystemExit(f"missing golden root {GOLDEN_ROOT}")
+    on_disk = {p.name for p in GOLDEN_ROOT.iterdir() if p.is_dir()}
+    listed = set(versions)
+    if listed != on_disk:
+        only_list = sorted(listed - on_disk, key=_parse_ver)
+        only_disk = sorted(on_disk - listed, key=_parse_ver)
+        raise SystemExit(
+            "supportedVersions does not match testdata/golden/format directories: "
+            f"only in list {only_list}, only on disk {only_disk}"
+        )
+
+
+def _platform_minor_by_format(versions: list[str]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for ver in versions:
+        parts = ver.split(".")
+        if len(parts) != 2 or parts[0] != "2" or not parts[1].isdigit():
+            raise SystemExit(
+                f"supported version {ver!r} is not 2.N; "
+                "platformMinorByFormat is derived only for that shape"
+            )
+        minor = int(parts[1]) + _PLATFORM_MINOR_OFFSET
+        # 8.5 / формат 2.21+ в эту линейку не входят (Defaults оставляет их отдельно).
+        if minor >= 28:
+            raise SystemExit(
+                f"supported version {ver} derives platform minor {minor}; "
+                "platformMinorByFormat covers the 8.3 line only (through 2.20 / minor 27)"
+            )
+        out[ver] = minor
+    if len(set(out.values())) != len(out):
+        raise SystemExit("derived platformMinorByFormat has duplicate platform minors")
+    return out
+
+
+def _tracked_object_tags(allow: dict) -> frozenset[str]:
+    if "trackedObjectTags" not in allow or not isinstance(allow.get("trackedObjectTags"), list):
+        raise SystemExit(
+            "format-profile-allowlist.json: trackedObjectTags must be a list of object local names"
+        )
+    tags: set[str] = set()
+    for item in allow["trackedObjectTags"]:
+        if not isinstance(item, str) or not item.strip():
+            raise SystemExit(
+                "format-profile-allowlist.json: trackedObjectTags entries must be non-empty strings"
+            )
+        name = item.strip()
+        if name in tags:
+            raise SystemExit(f"duplicate trackedObjectTags entry {name}")
+        tags.add(name)
+    return frozenset(tags)
 
 
 def _text(el: ET.Element | None) -> str:
@@ -211,16 +270,19 @@ def _walk_tracked_scopes(
     el: ET.Element,
     ancestors: tuple[str, ...],
     into: dict[str, set[tuple[str, str, str]]],
+    tracked: frozenset[str],
 ) -> None:
     local = _local(el.tag)
-    if local in _TRACKED_OBJECT_TAGS and ancestors:
+    if local in tracked and ancestors:
         into.setdefault(local, set()).add(_scope_tuple(ancestors[-1], ancestors))
     child_ancestors = ancestors + (local,)
     for child in list(el):
-        _walk_tracked_scopes(child, child_ancestors, into)
+        _walk_tracked_scopes(child, child_ancestors, into, tracked)
 
 
-def _scan_tracked_scopes(dump_dir: Path) -> dict[str, set[tuple[str, str, str]]]:
+def _scan_tracked_scopes(
+    dump_dir: Path, tracked: frozenset[str]
+) -> dict[str, set[tuple[str, str, str]]]:
     found: dict[str, set[tuple[str, str, str]]] = {}
     if not dump_dir.is_dir():
         return found
@@ -229,7 +291,7 @@ def _scan_tracked_scopes(dump_dir: Path) -> dict[str, set[tuple[str, str, str]]]
             root = ET.parse(xml_path).getroot()
         except (ET.ParseError, OSError) as exc:
             raise SystemExit(f"failed to parse {xml_path}: {exc}") from exc
-        _walk_tracked_scopes(root, (), found)
+        _walk_tracked_scopes(root, (), found, tracked)
     return found
 
 
@@ -326,21 +388,12 @@ def _build_mobile_strip_rules(mobile_min: dict[str, str]) -> list[dict]:
     ]
 
 
-def _platform_minor_by_format() -> dict[str, int]:
-    return {
-        "2.13": 20,
-        "2.14": 21,
-        "2.15": 22,
-        "2.16": 23,
-        "2.17": 24,
-        "2.18": 25,
-        "2.19": 26,
-        "2.20": 27,
-    }
-
-
 def extract() -> dict:
     allow = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
+    versions = _supported_versions(allow)
+    tracked_tags = _tracked_object_tags(allow)
+    _assert_golden_versions(versions)
+    baseline = versions[0]
     property_first: dict[str, str] = {}
     scopes: dict[str, set[tuple[str, str, str]]] = {}
     mobile_first: dict[str, str] = {}
@@ -349,7 +402,7 @@ def extract() -> dict:
     defaults_by_format: dict[str, dict[str, str]] = {}
     sources: dict[str, list[str]] = {}
 
-    for ver in VERSIONS:
+    for ver in versions:
         root = GOLDEN_ROOT / ver
         empty = root / "cf-empty-infobase" / "Configuration.xml"
         if not empty.is_file():
@@ -367,15 +420,12 @@ def extract() -> dict:
                 continue
             scopes.setdefault(name, set()).add(_CONFIGURATION_SCOPE)
         for sub in ("cf-bare-objects", "cf-object-nodes"):
-            found = _scan_tracked_scopes(root / sub)
+            found = _scan_tracked_scopes(root / sub, tracked_tags)
             tracked |= set(found)
             for name, found_scopes in found.items():
                 scopes.setdefault(name, set()).update(found_scopes)
 
         for name in tracked:
-            if name in _CONFIG_BASELINE_SKIP and name not in _TRACKED_OBJECT_TAGS:
-                continue
-            # Only gate tags that are tracked or not baseline.
             if name in _CONFIG_BASELINE_SKIP:
                 continue
             if name not in property_first:
@@ -384,7 +434,7 @@ def extract() -> dict:
                 property_first[name] = _min_ver(property_first[name], ver)
 
         mobiles = _mobile_list(empty)
-        if ver == "2.13":
+        if ver == baseline:
             mobile_base = [n for n, _ in mobiles]
         for name, use in mobiles:
             if name not in mobile_first:
@@ -396,15 +446,9 @@ def extract() -> dict:
 
         defaults_by_format[ver] = _config_defaults(empty)
 
-    # Property map: only those that appear after 2.13 (or tracked object tags with first>2.13).
+    # Гейт — имя, которого нет в самой старой поддерживаемой версии.
     property_min = {
-        k: v
-        for k, v in sorted(property_first.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0]))
-        if v != "2.13" or k in _TRACKED_OBJECT_TAGS and v != "2.13"
-    }
-    # Keep tracked tags even when first seen at 2.13? No — if present at 2.13 they are not gates.
-    property_min = {
-        k: v for k, v in property_first.items() if _parse_ver(v) > _parse_ver("2.13")
+        k: v for k, v in property_first.items() if _parse_ver(v) > _parse_ver(baseline)
     }
     property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
 
@@ -414,12 +458,6 @@ def extract() -> dict:
     property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
     property_strip_rules = _build_property_strip_rules(property_min, scopes, allow)
 
-    mobile_min = {
-        k: v
-        for k, v in mobile_first.items()
-        if k not in mobile_base and _parse_ver(v) > _parse_ver("2.13")
-    }
-    # Anything in mobile_first not in base list of 2.13
     base_set = set(mobile_base)
     mobile_min = {
         k: v for k, v in mobile_first.items() if k not in base_set
@@ -438,8 +476,9 @@ def extract() -> dict:
     return {
         "generatorVersion": GENERATOR_VERSION,
         "generatedAt": date.today().isoformat(),
-        "supportedRange": {"min": "2.13", "max": "2.20"},
-        "platformMinorByFormat": _platform_minor_by_format(),
+        "supportedVersions": versions,
+        "supportedRange": {"min": versions[0], "max": versions[-1]},
+        "platformMinorByFormat": _platform_minor_by_format(versions),
         "propertyMinVersion": property_min,
         "propertyStripRules": property_strip_rules,
         "mobileFunctionalityMinVersion": mobile_min,
@@ -490,7 +529,8 @@ def main() -> int:
         print("format-profile.json up to date")
         return 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
+    # *.json в репозитории — LF, даже если скрипт запущен на Windows.
+    args.output.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {args.output}")
     print(
         "properties={0} stripRules={1} mobileGates={2} mobileRules={3} mobileBase={4}".format(

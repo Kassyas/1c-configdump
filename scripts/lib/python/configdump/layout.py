@@ -119,6 +119,22 @@ def format_allows_mobile_functionality(
     return format_version_at_least(dump_format_version, minimum)
 
 
+def _compatibility_mode_from_platform_map(fmt: str, profile: dict) -> str:
+    """Как Get-ConfigDumpCompatibilityModeForFormatVersion: карта профиля, затем 2.21+, затем max."""
+    minors = profile.get("platformMinorByFormat") or {}
+    if fmt in minors:
+        return f"Version8_3_{int(minors[fmt])}"
+    if format_version_at_least(fmt, "2.21"):
+        return "Version8_5_1"
+    max_fmt = str((profile.get("supportedRange") or {}).get("max") or "")
+    if max_fmt in minors:
+        return f"Version8_3_{int(minors[max_fmt])}"
+    raise KeyError(
+        "format-profile.json platformMinorByFormat has no entry for "
+        f"{fmt!r} or supportedRange.max"
+    )
+
+
 def compatibility_modes_for_format(dump_format_version: str) -> tuple[str, str]:
     """Пара (CompatibilityMode, ConfigurationExtensionCompatibilityMode), как в PS-профиле."""
     fmt = dump_format_version.strip()
@@ -127,11 +143,7 @@ def compatibility_modes_for_format(dump_format_version: str) -> tuple[str, str]:
     compat = str(defaults.get("CompatibilityMode") or "")
     ext = str(defaults.get("ConfigurationExtensionCompatibilityMode") or "")
     if not compat:
-        if format_version_at_least(fmt, "2.21"):
-            compat = "Version8_5_1"
-        else:
-            minor = (p.get("platformMinorByFormat") or {}).get(fmt, 27)
-            compat = f"Version8_3_{minor}"
+        compat = _compatibility_mode_from_platform_map(fmt, p)
     if not ext:
         ext = compat
     return compat, ext

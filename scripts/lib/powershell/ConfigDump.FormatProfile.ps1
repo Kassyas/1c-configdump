@@ -36,6 +36,22 @@ function Get-ConfigDumpSupportedDumpFormatVersionRange {
     }
 }
 
+# format → минор платформы 8.3.N. Считает extract из supportedVersions; Defaults читает для 2.13+.
+function Get-ConfigDumpPlatformMinorByFormatMap {
+    [CmdletBinding()]
+    param()
+    $data = Get-ConfigDumpFormatProfileData
+    $prop = $data.PSObject.Properties['platformMinorByFormat']
+    if ($null -eq $prop -or $null -eq $prop.Value) {
+        throw 'format-profile.json has no platformMinorByFormat (run scripts/tools/extract-format-profile.py)'
+    }
+    $map = @{}
+    foreach ($p in $prop.Value.PSObject.Properties) {
+        $map[[string]$p.Name] = [int]$p.Value
+    }
+    return $map
+}
+
 function Test-ConfigDumpFormatVersionSupported {
     [CmdletBinding()]
     param(
@@ -187,12 +203,6 @@ function Get-ConfigDumpFormatProfileDefaults {
         ModalityUseMode                                 = $modality
         SynchronousPlatformExtensionAndAddInCallUseMode = $syncCall
         DatabaseTablespacesUseMode                      = $dbTables
-        IncludeDefaultReportAppearanceTemplate          = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'DefaultReportAppearanceTemplate')
-        IncludeDatabaseTablespacesUseMode               = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'DatabaseTablespacesUseMode')
-        IncludeAllowedIncomingShareRequestTypes         = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'AllowedIncomingShareRequestTypes')
-        IncludeTypeReductionMode                        = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'TypeReductionMode')
-        IncludeLineNumberLength                         = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'LineNumberLength')
-        IncludeUseOneCommand                            = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'UseOneCommand')
     }
 }
 

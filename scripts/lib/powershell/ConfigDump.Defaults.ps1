@@ -96,19 +96,26 @@ function Resolve-ConfigDumpSettingsPathValue {
     return [System.IO.Path]::GetFullPath((Join-Path -Path $anchor -ChildPath $trimmed))
 }
 
-# Версия формата XML-выгрузки (атрибут version у MetaDataObject). По умолчанию — актуальная линейка toolkit.
+# Версия формата XML-выгрузки (атрибут version у MetaDataObject). По умолчанию — верх supportedRange профиля.
 function Get-ConfigDumpDefaultDumpFormatVersion {
     [CmdletBinding()]
     param()
-    return '2.20'
+    $range = Get-ConfigDumpSupportedDumpFormatVersionRange
+    return [string]$range.Max
 }
 
-# Нижняя поддерживаемая платформа toolkit (минор релиза 8.3.N). Ниже — дельты свойств формата не описаны.
+# Нижняя поддерживаемая платформа toolkit (минор релиза 8.3.N) — из platformMinorByFormat для min профиля.
 # Документация: README.md «Платформа 1С и версия формата выгрузки».
 function Get-ConfigDumpMinimumSupportedPlatformMinor {
     [CmdletBinding()]
     param()
-    return 20
+    $range = Get-ConfigDumpSupportedDumpFormatVersionRange
+    $map = Get-ConfigDumpPlatformMinorByFormatMap
+    $minFmt = [string]$range.Min
+    if (-not $map.ContainsKey($minFmt)) {
+        throw "platformMinorByFormat has no entry for supported minimum $minFmt"
+    }
+    return [int]$map[$minFmt]
 }
 
 function Get-ConfigDumpMinimumSupportedDumpFormatVersion {
@@ -118,20 +125,27 @@ function Get-ConfigDumpMinimumSupportedDumpFormatVersion {
 }
 
 # Соответствие платформы 8.3.N → версия формата выгрузки (ИТС / замеры).
+# 2.13+ берётся из platformMinorByFormat профиля. Ниже 2.13 профиля нет — карта остаётся здесь.
 function Get-ConfigDumpFormatVersionForPlatformRelease {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [int] $PlatformMinor
     )
-    $map = @{
-        10 = '2.4'; 11 = '2.5'; 12 = '2.6'; 13 = '2.7'; 14 = '2.8'; 15 = '2.9'
-        16 = '2.9.1'; 17 = '2.10'; 18 = '2.11'; 19 = '2.12'; 20 = '2.13'
-        21 = '2.14'; 22 = '2.15'; 23 = '2.16'; 24 = '2.17'; 25 = '2.18'
-        26 = '2.19'; 27 = '2.20'
+    $byMinor = @{}
+    $profileMap = Get-ConfigDumpPlatformMinorByFormatMap
+    foreach ($fmt in @($profileMap.Keys)) {
+        $byMinor[[int]$profileMap[$fmt]] = [string]$fmt
     }
-    if ($map.ContainsKey($PlatformMinor)) {
-        return [string]$map[$PlatformMinor]
+    if ($byMinor.ContainsKey($PlatformMinor)) {
+        return [string]$byMinor[$PlatformMinor]
+    }
+    $belowProfile = @{
+        10 = '2.4'; 11 = '2.5'; 12 = '2.6'; 13 = '2.7'; 14 = '2.8'; 15 = '2.9'
+        16 = '2.9.1'; 17 = '2.10'; 18 = '2.11'; 19 = '2.12'
+    }
+    if ($belowProfile.ContainsKey($PlatformMinor)) {
+        return [string]$belowProfile[$PlatformMinor]
     }
     if ($PlatformMinor -ge 28) {
         return '2.21'
@@ -284,19 +298,26 @@ function Get-ConfigDumpCompatibilityModeForFormatVersion {
         [string] $DumpFormatVersion
     )
     $fmt = $DumpFormatVersion.Trim()
+    $map = Get-ConfigDumpPlatformMinorByFormatMap
+    if ($map.ContainsKey($fmt)) {
+        return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$map[$fmt]))
+    }
+    # Выше реестра профиля (8.5 / формат 2.21+), если карта эту версию не задаёт.
     if ($fmt -eq '2.21' -or (Test-ConfigDumpFormatVersionAtLeast -Current $fmt -Minimum '2.21')) {
         return 'Version8_5_1'
     }
-    $rev = @{
+    $belowProfile = @{
         '2.4' = 10; '2.5' = 11; '2.6' = 12; '2.7' = 13; '2.8' = 14; '2.9' = 15
-        '2.9.1' = 16; '2.10' = 17; '2.11' = 18; '2.12' = 19; '2.13' = 20
-        '2.14' = 21; '2.15' = 22; '2.16' = 23; '2.17' = 24; '2.18' = 25
-        '2.19' = 26; '2.20' = 27
+        '2.9.1' = 16; '2.10' = 17; '2.11' = 18; '2.12' = 19
     }
-    if ($rev.ContainsKey($fmt)) {
-        return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$rev[$fmt]))
+    if ($belowProfile.ContainsKey($fmt)) {
+        return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$belowProfile[$fmt]))
     }
-    return 'Version8_3_27'
+    $maxFmt = [string](Get-ConfigDumpSupportedDumpFormatVersionRange).Max
+    if (-not $map.ContainsKey($maxFmt)) {
+        throw "platformMinorByFormat has no entry for supported maximum $maxFmt"
+    }
+    return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$map[$maxFmt]))
 }
 
 # Профили формата 2.13–2.20 (свойства, mobile, Convert/Repair).
