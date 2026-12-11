@@ -4,7 +4,8 @@
 
 Modes:
   schema        — compile MDClasses schema for each version (hard fail)
-  admissibility — property/mobile names from format-profile.json exist in XSD (allowlist soft)
+  admissibility — property/mobile names exist in the XSD of that name's min version
+                  (newer than the newest shipped schema is skipped; allowlist soft)
   document      — validate ALL MetaDataObject XML under allowlisted golden subsets;
                   platform↔XSD gaps only via exceptions[].messageSubstrings
 """
@@ -168,70 +169,138 @@ def check_schema_compile(versions: tuple[str, ...]) -> list[str]:
     return errors
 
 
+def _version_key(ver: str) -> tuple[int, ...]:
+    parts = [int(x) for x in str(ver).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _schema_version_for_min(min_v: str, versions: tuple[str, ...]) -> str | None:
+    """Пакет XSD, в котором имя с этой min-version уже обязано быть объявлено.
+
+    Совпадение с версией из реестра — этот каталог. Новее последнего пакета (2.21+) — нет схемы.
+    Ниже самого раннего пакета — самый ранний. Между пакетами — последний пакет, который <= min.
+    """
+    if not versions:
+        return None
+    key = _version_key(min_v)
+    keyed = [(_version_key(v), v) for v in versions]
+    if key > keyed[-1][0]:
+        return None
+    for k, v in keyed:
+        if k == key:
+            return v
+    chosen = None
+    for k, v in keyed:
+        if k <= key:
+            chosen = v
+    return chosen if chosen is not None else keyed[0][1]
+
+
 def check_admissibility(versions: tuple[str, ...], allow: dict, profile: dict) -> list[str]:
     errors: list[str] = []
+    # propertyAbsentFromEmptyGolden — нет в golden, но имя всё равно должно быть в XSD своей min-version.
     skip_props = {
         e["name"]
         for e in allow.get("exceptions", [])
         if e.get("kind") in {
-            "propertyAbsentFromEmptyGolden",
             "propertyNotInXsdYet",
             "manualStripOnly",
         }
         and e.get("name")
     }
-    for name, min_v in profile.get("propertyMinVersion", {}).items():
-        parts = [int(x) for x in str(min_v).split(".")]
-        while len(parts) < 2:
-            parts.append(0)
-        if parts[0] > 2 or (parts[0] == 2 and parts[1] >= 21):
-            skip_props.add(name)
-
     mobile_skip = {
         e["name"]
         for e in allow.get("exceptions", [])
         if e.get("kind") == "mobileEnumMissingInXsd" and e.get("name")
     }
 
-    xsd_dir = XSD_ROOT / versions[-1]
-    decls = _element_decl_names(xsd_dir)
-    mobile_enum = _enum_values(xsd_dir, "MobileApplicationFunctionalities")
+    decls_by_ver: dict[str, set[str]] = {}
+    enum_by_ver: dict[str, set[str] | None] = {}
 
+    def decls_for(ver: str) -> set[str]:
+        cached = decls_by_ver.get(ver)
+        if cached is None:
+            xsd_dir = XSD_ROOT / ver
+            if not xsd_dir.is_dir():
+                raise FileNotFoundError(f"missing XSD dir {xsd_dir}")
+            cached = _element_decl_names(xsd_dir)
+            decls_by_ver[ver] = cached
+        return cached
+
+    def enum_for(ver: str) -> set[str] | None:
+        if ver not in enum_by_ver:
+            enum_by_ver[ver] = _enum_values(XSD_ROOT / ver, "MobileApplicationFunctionalities")
+        return enum_by_ver[ver]
+
+    checked_props = 0
+    skipped_newer = 0
     for name, min_v in sorted(profile.get("propertyMinVersion", {}).items()):
         if name in skip_props:
             continue
-        parts = [int(x) for x in str(min_v).split(".")]
-        while len(parts) < 2:
-            parts.append(0)
-        if parts[0] > 2 or (parts[0] == 2 and parts[1] >= 21):
+        schema_ver = _schema_version_for_min(str(min_v), versions)
+        if schema_ver is None:
+            skipped_newer += 1
             continue
+        try:
+            decls = decls_for(schema_ver)
+        except (FileNotFoundError, OSError) as exc:
+            errors.append(f"admissibility: property {name!r} (min {min_v}): {exc}")
+            continue
+        checked_props += 1
         if name not in decls:
             errors.append(
-                f"admissibility: property {name!r} (min {min_v}) not declared in XSD {versions[-1]}"
+                f"admissibility: property {name!r} (min {min_v}) "
+                f"not declared in XSD {schema_ver}"
             )
 
-    if mobile_enum is not None:
-        for name in sorted(profile.get("mobileFunctionalityMinVersion", {})):
-            if name in mobile_skip:
-                continue
-            if name not in mobile_enum:
-                errors.append(
-                    f"admissibility: mobile {name!r} missing from XSD enum "
-                    f"MobileApplicationFunctionalities ({versions[-1]})"
-                )
+    checked_mobile = 0
+    for name, min_v in sorted(profile.get("mobileFunctionalityMinVersion", {}).items()):
+        if name in mobile_skip:
+            continue
+        schema_ver = _schema_version_for_min(str(min_v), versions)
+        if schema_ver is None:
+            skipped_newer += 1
+            continue
+        enum_vals = enum_for(schema_ver)
+        if enum_vals is None:
+            errors.append(
+                f"admissibility: MobileApplicationFunctionalities enum not found in XSD {schema_ver} "
+                f"(cannot check mobile {name!r})"
+            )
+            continue
+        checked_mobile += 1
+        if name not in enum_vals:
+            errors.append(
+                f"admissibility: mobile {name!r} (min {min_v}) missing from XSD enum "
+                f"MobileApplicationFunctionalities ({schema_ver})"
+            )
+
+    base_ver = versions[0]
+    base_enum = enum_for(base_ver)
+    if base_enum is None:
+        errors.append(
+            f"admissibility: MobileApplicationFunctionalities enum not found in XSD {base_ver} "
+            "(cannot check mobile base list)"
+        )
+    else:
         for name in profile.get("mobileBaseList", []):
             if name in mobile_skip:
                 continue
-            if name not in mobile_enum:
+            checked_mobile += 1
+            if name not in base_enum:
                 errors.append(
                     f"admissibility: base mobile {name!r} missing from XSD enum "
-                    f"({versions[-1]})"
+                    f"MobileApplicationFunctionalities ({base_ver})"
                 )
-    else:
-        print("admissibility: MobileApplicationFunctionalities enum not found (skip mobile checks)")
 
     if not errors:
-        print(f"admissibility vs XSD {versions[-1]}: OK")
+        print(
+            "admissibility vs min-version XSD: OK "
+            f"(properties={checked_props}, mobile={checked_mobile}, "
+            f"skipped_newer_than_{versions[-1]}={skipped_newer})"
+        )
     return errors
 
 

@@ -118,17 +118,9 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 | **8.3.27** | **2.20** | **да** (умолчание шаблонов) |
 | 8.5.1–8.5.3 | 2.21 | ограниченно |
 
-### Профиль формата: что появляется по версиям
+### Профиль формата по версиям
 
-Эталон: пустые выгрузки платформы. Код: `ConfigDump.FormatProfile.ps1` / `configdump.layout`.
-
-| С версии | Платформа | Изменения |
-|---|---|---|
-| 2.15 | 8.3.22 | `DefaultReportAppearanceTemplate`; mobile `Videoconferences` |
-| 2.16 | 8.3.23 | `DatabaseTablespacesUseMode`; mobile `NFC`, `DocumentScanning` |
-| 2.17 | 8.3.24 | `AllowedIncomingShareRequestTypes`; mobile `SpeechToText`, `Geofences`, `IncomingShareRequests`, … |
-| 2.18 | 8.3.25 | `TypeReductionMode`; mobile `TextToSpeech` |
-| 2.20 | 8.3.27 | `LineNumberLength` у табличных частей |
+Состав свойств и mobile-функций по версиям — карты `propertyMinVersion` и `mobileFunctionalityMinVersion` в [`scripts/lib/format-profile.json`](scripts/lib/format-profile.json). Откуда они берутся и как обновлять профиль: [docs/format-profile-sources.md](docs/format-profile-sources.md).
 
 Генерация нового `Configuration.xml` под формат также выставляет профиль совместимости пустой ИБ (`CompatibilityMode`, `InterfaceCompatibilityMode=Taxi`, `ModalityUseMode=DontUse` и т.д.).
 

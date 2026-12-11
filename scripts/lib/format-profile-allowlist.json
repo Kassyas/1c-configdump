@@ -79,9 +79,9 @@
       "kind": "xsdVsPlatformDocumentGap",
       "name": "ObjectBelonging",
       "messageSubstrings": [
-        "ObjectBelonging )"
+        "Expected is ( {http://v8.1c.ru/8.3/MDClasses}ObjectBelonging )."
       ],
-      "reason": "XSD property sequences expect ObjectBelonging for adopted/extension objects; main-config golden dumps skip it. Covers 'Expected is ObjectBelonging' and 'Missing ... ObjectBelonging'."
+      "reason": "XSD property sequences expect ObjectBelonging for adopted/extension objects; main-config golden dumps skip it. Both 'This element is not expected' and 'Missing child element(s)' end with this sole expected element."
     },
     {
       "kind": "xsdVsPlatformDocumentGap",
@@ -129,7 +129,7 @@
       "kind": "xsdVsPlatformDocumentGap",
       "name": "AttributePropertySequence",
       "messageSubstrings": [
-        "FillChecking': This element is not expected",
+        "FillChecking': This element is not expected. Expected is one of (",
         "Indexing': This element is not expected",
         "DenyIncompleteValues': This element is not expected"
       ],
@@ -138,11 +138,7 @@
     {
       "kind": "compatibilityModeEnumIncompleteInXsd",
       "name": "CompatibilityMode",
-      "messageSubstrings": [
-        "CompatibilityMode': ",
-        "ConfigurationExtensionCompatibilityMode': "
-      ],
-      "reason": "Designer XSD enum often stops earlier than Version8_3_20…Version8_3_27 / Version8_5_* written by the platform. Golden wins. Wired via dedicated enum gap check + document message filter."
+      "reason": "Designer XSD enum often stops earlier than Version8_3_20…Version8_3_27 / Version8_5_* written by the platform. Golden wins. Checked by comparing golden CompatibilityMode values to the XSD enum. Current golden documents do not emit this diagnostic, so document mode does not carry a prefix that would hide every error on the element."
     },
     {
       "kind": "propertyAbsentFromEmptyGolden",

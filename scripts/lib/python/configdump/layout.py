@@ -43,14 +43,38 @@ _ANY_NON_XML_DECL_VERSION_RE = re.compile(
 )
 
 
-@lru_cache(maxsize=1)
-def load_format_profile() -> dict:
-    if not FORMAT_PROFILE_PATH.is_file():
+@lru_cache(maxsize=8)
+def _read_format_profile(path_str: str) -> dict:
+    profile_path = Path(path_str)
+    if not profile_path.is_file():
         raise FileNotFoundError(
-            f"format-profile.json not found: {FORMAT_PROFILE_PATH} "
+            f"format-profile.json not found: {profile_path} "
             "(run scripts/tools/extract-format-profile.py)"
         )
-    return json.loads(FORMAT_PROFILE_PATH.read_text(encoding="utf-8"))
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"format-profile.json is not an object: {profile_path}")
+    return data
+
+
+def load_format_profile(path: Path | str | None = None) -> dict:
+    """Профиль формата. path подменяет файл для теста; по умолчанию FORMAT_PROFILE_PATH.
+
+    Нет файла — FileNotFoundError. Кэш ключуется путём, cache_clear сбрасывает и план convert.
+    """
+    profile_path = FORMAT_PROFILE_PATH if path is None else Path(path)
+    return _read_format_profile(str(profile_path))
+
+
+def _clear_format_profile_cache() -> None:
+    _read_format_profile.cache_clear()
+    plan_fn = globals().get("_conversion_plan")
+    cache_clear = getattr(plan_fn, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+
+
+load_format_profile.cache_clear = _clear_format_profile_cache  # type: ignore[attr-defined]
 
 
 def _profile() -> dict:
@@ -71,6 +95,8 @@ def format_version_at_least(current: str, minimum: str) -> bool:
 SUPPORTED_DUMP_FORMAT_MIN = "2.13"
 SUPPORTED_DUMP_FORMAT_MAX = "2.20"
 DEFAULT_DUMP_FORMAT_VERSION = "2.20"
+# Снимок после успешной загрузки. format_allows_* его не читает: пустой словарь
+# при отсутствующем JSON не должен выглядеть как «ограничений нет».
 FORMAT_PROPERTY_MIN_VERSION: dict[str, str] = {}
 FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION: dict[str, str] = {}
 
@@ -93,7 +119,7 @@ def _refresh_public_constants() -> None:
 try:
     _refresh_public_constants()
 except FileNotFoundError:
-    # Allow import during bootstrap before first extract; callers will fail clearly later.
+    # Импорт возможен до первого extract. Гейты ниже падают, а не читают пустые карты.
     pass
 
 
@@ -103,20 +129,45 @@ def format_version_supported(dump_format_version: str) -> bool:
     ) and format_version_at_least(SUPPORTED_DUMP_FORMAT_MAX, dump_format_version)
 
 
-def format_allows_property(dump_format_version: str, property_name: str) -> bool:
-    minimum = FORMAT_PROPERTY_MIN_VERSION.get(property_name)
-    if not minimum:
+def _version_map(key: str) -> dict:
+    """Карта гейтов из профиля. Нет файла, нет объекта или пустая карта — ошибка.
+
+    Имя, которого нет в непустой карте, по-прежнему не гейт (как в PowerShell).
+    Пустая карта не означает «разрешено всё»: иначе отсутствующий JSON неотличим от профиля без ограничений.
+    """
+    raw = _profile().get(key)
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(
+            f"format-profile.json {key} is missing or empty; "
+            "refusing to treat every name as allowed "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    return raw
+
+
+def _allows_named_version(dump_format_version: str, name: str, key: str) -> bool:
+    raw = _version_map(key)
+    if name not in raw:
         return True
-    return format_version_at_least(dump_format_version, minimum)
+    minimum = raw[name]
+    if not isinstance(minimum, str) or not minimum.strip():
+        raise ValueError(
+            f"format-profile.json {key}[{name!r}] has no version "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    return format_version_at_least(dump_format_version, minimum.strip())
+
+
+def format_allows_property(dump_format_version: str, property_name: str) -> bool:
+    return _allows_named_version(dump_format_version, property_name, "propertyMinVersion")
 
 
 def format_allows_mobile_functionality(
     dump_format_version: str, functionality_name: str
 ) -> bool:
-    minimum = FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION.get(functionality_name)
-    if not minimum:
-        return True
-    return format_version_at_least(dump_format_version, minimum)
+    return _allows_named_version(
+        dump_format_version, functionality_name, "mobileFunctionalityMinVersion"
+    )
 
 
 def _compatibility_mode_from_platform_map(fmt: str, profile: dict) -> str:

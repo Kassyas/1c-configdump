@@ -7,7 +7,7 @@
 | `testdata/golden/format/<ver>/` | Генерация и дефолты; min-version свойств и mobile |
 | `third_party/xsd/<ver>/` | Доп. валидация допустимости (CI) |
 | `scripts/lib/format-profile-allowlist.json` | Ручные overlay (2.21+ strip; свойства вне empty-IB) и исключения golden↔XSD |
-| `scripts/lib/format-profile.json` | Сгенерированный артефакт; его читают PowerShell и Python |
+| `scripts/lib/format-profile.json` | Сгенерированный артефакт; его читают PowerShell и Python. Исключения XSD в него не копируются |
 
 При конфликте **побеждает golden**; исключение фиксируется в allowlist (пример: `SpeechToText`).
 
@@ -56,12 +56,12 @@ GitHub Actions: `.github/workflows/format-profile.yml` (extract `--check`, conve
 | Режим | Покрытие |
 |---|---|
 | `schema` | компиляция MDClasses для 2.13–2.20 |
-| `admissibility` | имена свойств/mobile из `format-profile.json` есть в XSD (или exception) |
+| `admissibility` | имя из `propertyMinVersion` / `mobileFunctionalityMinVersion` есть в XSD **этой** min-version (новее последнего пакета схем пропускается; базовый mobile-список — в XSD самой ранней версии; иначе exception) |
 | `document` | **все** `MetaDataObject` в subsets `documentSubsets` (empty/bare/object-nodes) |
 
 Парсер: `resolve_entities=False`, `no_network=True`.
 
-Document-ошибки гасятся **только** через `exceptions[].messageSubstrings` (платформа↔XSD). Исключение `compatibilityModeEnumIncompleteInXsd` дополнительно проверяется явным сравнением golden `CompatibilityMode` с enum XSD. Новая ошибка вне catalog = fail CI.
+Document-ошибки гасятся **только** через `exceptions[].messageSubstrings` (платформа↔XSD). Исключение `compatibilityModeEnumIncompleteInXsd` проверяется сравнением golden `CompatibilityMode` с enum XSD и не добавляет подстроку, которая глушила бы любую ошибку этого элемента. Новая ошибка вне catalog = fail CI.
 
 ## Структура golden
 

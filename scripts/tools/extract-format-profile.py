@@ -450,9 +450,7 @@ def extract() -> dict:
     property_min = {
         k: v for k, v in property_first.items() if _parse_ver(v) > _parse_ver(baseline)
     }
-    property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
-
-    # Merge manual (2.21+) from allowlist — always overlay.
+    # Ручные версии (2.21+) всегда поверх golden. Сортировка одна, после overlay.
     for k, v in allow.get("manualPropertyMinVersion", {}).items():
         property_min[k] = v
     property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
@@ -492,7 +490,6 @@ def extract() -> dict:
             "allowlist": "scripts/lib/format-profile-allowlist.json",
             "perVersion": sources,
         },
-        "allowlistExceptions": allow.get("exceptions", []),
     }
 
 
