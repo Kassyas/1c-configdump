@@ -3305,11 +3305,7 @@ if ($EnsureDependencyStubs) {
     if (-not (Test-Path -LiteralPath $stubScanPy)) {
         throw "Не найден скрипт сканирования заглушек: $stubScanPy"
     }
-    $pyResolvedForStub = $PythonPath
-    $pyCmdStub = Get-Command -Name $PythonPath -ErrorAction SilentlyContinue
-    if ($pyCmdStub -and $pyCmdStub.CommandType -eq 'Application' -and -not [string]::IsNullOrWhiteSpace($pyCmdStub.Source)) {
-        $pyResolvedForStub = $pyCmdStub.Source
-    }
+    $pyResolvedForStub = Resolve-ConfigDumpPythonExe -Preferred $PythonPath
     $totalStubObjectsAdded = 0
     $cascadeStoppedAt = 0
     $stubHaystackSb = [System.Text.StringBuilder]::new()

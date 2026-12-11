@@ -664,6 +664,12 @@ $syn
 "@
         }
         'HTTPService' {
+            $rootToken = 'stub-' + ([regex]::Replace($ObjName, '[^0-9A-Za-z_]', ''))
+            if ($rootToken.Length -le 5) {
+                $rootHex = ([regex]::Replace([string]$g[0], '[^0-9A-Za-z]', ''))
+                if ($rootHex.Length -gt 8) { $rootHex = $rootHex.Substring(0, 8) }
+                $rootToken = 'stub-' + $rootHex
+            }
             return @"
 $hdr
 	<HTTPService uuid="$($g[0])">
@@ -671,7 +677,7 @@ $hdr
 			<Name>$e</Name>
 $syn
 			<Comment/>
-			<RootURL>stub</RootURL>
+			<RootURL>$rootToken</RootURL>
 			<ReuseSessions>AutoUse</ReuseSessions>
 			<SessionMaxAge>20</SessionMaxAge>
 		</Properties>
@@ -1351,10 +1357,9 @@ $dim
                 $ii += Get-GeneratedTypePair "AccountingRegister$c.$e" $c $g[$ix] $g[$ix + 1]
                 $ix += 2
             }
+            # Без Correspondence / MaxExtDimensionCount>0 платформа не принимает ExtDimension* и BalanceGroupNames.
             $stdParts = @('PeriodAdjustment', 'Account', 'Active', 'LineNumber', 'Recorder')
-            $std = ($stdParts | ForEach-Object { Get-XrStandardAttributeCommon $_ }) + (Get-XrStandardAttributeCommon 'Period' 'ShowError')
-            $std += (Get-XrStandardAttributeCommon 'ExtDimension1'), (Get-XrStandardAttributeCommon 'ExtDimensionType1'), (Get-XrStandardAttributeCommon 'ExtDimension2'), (Get-XrStandardAttributeCommon 'ExtDimensionType2'), (Get-XrStandardAttributeCommon 'ExtDimension3'), (Get-XrStandardAttributeCommon 'ExtDimensionType3')
-            $std = $std -join "`n"
+            $std = (($stdParts | ForEach-Object { Get-XrStandardAttributeCommon $_ }) + (Get-XrStandardAttributeCommon 'Period' 'ShowError')) -join "`n"
             $res = @"
 			<Resource uuid="$($g[20])">
 				<Properties>
@@ -1394,7 +1399,6 @@ $dim
 					<LinkByType/>
 					<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>
 					<Balance>true</Balance>
-					<BalanceGroupNames/>
 					<FullTextSearch>Use</FullTextSearch>
 				</Properties>
 			</Resource>
@@ -1437,7 +1441,6 @@ $dim
 					<LinkByType/>
 					<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>
 					<Balance>true</Balance>
-					<BalanceGroupNames/>
 					<Indexing>DontIndex</Indexing>
 					<FullTextSearch>Use</FullTextSearch>
 				</Properties>

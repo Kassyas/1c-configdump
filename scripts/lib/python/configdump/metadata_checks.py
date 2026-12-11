@@ -376,6 +376,7 @@ def child_objects_warnings(dump_root: Path) -> list[str]:
 _RX_SIMPLE_FORM_OR_TEMPLATE_CHILD = re.compile(
     r"[ \t]*<(Form|Template)>([^<]+)</\1>[ \t]*\r?\n?"
 )
+_RX_MD_IDENTIFIER = re.compile(r"^[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*$")
 _DEFAULT_FORM_PROPERTY_TAGS = (
     "DefaultObjectForm",
     "DefaultListForm",
@@ -432,6 +433,13 @@ def strip_missing_form_and_template_child_objects(dump_root: Path) -> list[str]:
             def _repl_child(match: re.Match[str]) -> str:
                 kind = match.group(1)
                 name = match.group(2).strip()
+                # <Template>/path</Template> у HTTP-сервиса — шаблон URL, не макет объекта.
+                if kind == "Template":
+                    prefix = text[: match.start()]
+                    if prefix.rfind("<URLTemplate") > prefix.rfind("<ChildObjects"):
+                        return match.group(0)
+                    if not _RX_MD_IDENTIFIER.match(name):
+                        return match.group(0)
                 if not name or _child_bundle_file_exists(obj_dir, kind, name):
                     return match.group(0)
                 removed.append(f"{kind}.{name}")
@@ -808,13 +816,8 @@ def _ensure_minimal_cht_attribute(xml_path: Path) -> list[str]:
         "\t\t\t\t</Properties>\n"
         "\t\t\t</Attribute>\n"
     )
-    if re.search(r"<ChildObjects\s*/>", text):
-        new_text = re.sub(r"<ChildObjects\s*/>", f"<ChildObjects>\n{attr}\t\t</ChildObjects>", text, count=1)
-    elif "</ChildObjects>" in text:
-        new_text = text.replace("</ChildObjects>", attr + "\t\t</ChildObjects>", 1)
-    else:
-        return []
-    if new_text == text:
+    new_text = _insert_into_child_objects(text, attr)
+    if not new_text or new_text == text:
         return []
     _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
     return [f"реквизитПВХ:{xml_path.name}"]
@@ -1222,7 +1225,13 @@ def _add_register_to_document_records(
     elif "</RegisterRecords>" in text:
         new_text = text.replace("</RegisterRecords>", item + "\t\t\t</RegisterRecords>", 1)
     else:
-        return False
+        child_at = text.find("<ChildObjects")
+        head = text if child_at < 0 else text[:child_at]
+        props_end = head.rfind("</Properties>")
+        if props_end < 0:
+            return False
+        block = f"<RegisterRecords>\n{item}\t\t\t</RegisterRecords>\n\t\t\t"
+        new_text = text[:props_end] + block + text[props_end:]
     if new_text == text:
         return False
     if "<Posting>Deny</Posting>" in new_text:
@@ -1427,14 +1436,120 @@ def _standard_command_available(dump_root: Path, tag: str, name: str) -> bool:
     return True
 
 
+def _metadata_flag_is_true(dump_root: Path, tag: str, name: str, flag: str) -> bool:
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return False
+    path = dump_root / folder / f"{name}.xml"
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    return f"<{flag}>true</{flag}>" in text
+
+
+def _object_has_nonempty_based_on(dump_root: Path, tag: str, name: str) -> bool:
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return False
+    path = dump_root / folder / f"{name}.xml"
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    block = re.search(r"<BasedOn>(.*?)</BasedOn>", text, re.DOTALL)
+    if not block:
+        return False
+    return bool(
+        re.search(
+            r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*",
+            block.group(1),
+        )
+    )
+
+
 def _interface_command_is_available(dump_root: Path, command_ref: str) -> bool:
-    m = _RX_INTERFACE_COMMAND_REF.match(command_ref.strip())
+    raw = command_ref.strip()
+    if raw.startswith("CommonCommand."):
+        name = raw.split(".", 1)[1].split(".", 1)[0].strip()
+        return bool(name) and (dump_root / "CommonCommands" / f"{name}.xml").is_file()
+    m = _RX_INTERFACE_COMMAND_REF.match(raw)
     if m is None:
         return True
     tag, name, kind, command_name = m.group(1), m.group(2), m.group(3), m.group(4)
     if kind == "StandardCommand":
-        return _standard_command_available(dump_root, tag, name)
+        if not _standard_command_available(dump_root, tag, name):
+            return False
+        if command_name == "CreateFolder":
+            return _metadata_flag_is_true(dump_root, tag, name, "Hierarchical")
+        if command_name == "CreateBasedOn":
+            return _object_has_nonempty_based_on(dump_root, tag, name)
+        return True
     return _object_has_child_command(dump_root, tag, name, command_name)
+
+
+def _form_command_name_is_available(dump_root: Path, value: str) -> bool:
+    v = value.strip()
+    if not v or v == "0":
+        return True
+    if v.startswith(("Form.Command.", "Form.StandardCommand.", "Form.Item.")):
+        return True
+    if re.match(r"^\d+(:[0-9a-fA-F-]+)?$", v):
+        return True
+    return _interface_command_is_available(dump_root, v)
+
+
+_RX_FORM_COMMAND_CONTROL = re.compile(
+    r"[ \t]*<(Button|Popup)\b[^>]*>(?:(?!</\1>).)*</\1>[ \t]*\r?\n?",
+    re.DOTALL,
+)
+
+
+def _strip_unavailable_form_command_names(dump_root: Path) -> list[str]:
+    """Убирает кнопки и пункты командного интерфейса формы с недоступной командой."""
+    done: list[str] = []
+    item_rx = re.compile(
+        r"[ \t]*<Item\b[^>]*>(?:(?!</Item>).)*</Item>[ \t]*\r?\n?",
+        re.DOTALL,
+    )
+    for xml_path in dump_root.rglob("Form.xml"):
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "<CommandName>" not in text and "<Command>" not in text and "<Command " not in text:
+            continue
+
+        def _ctrl_repl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            names = re.findall(r"<CommandName>\s*([^<]+?)\s*</CommandName>", block)
+            if names and any(not _form_command_name_is_available(dump_root, n) for n in names):
+                return ""
+            return block
+
+        def _item_repl(match: re.Match[str]) -> str:
+            cmds = re.findall(r"<Command>([^<]+)</Command>", match.group(0))
+            if cmds and any(not _form_command_name_is_available(dump_root, c) for c in cmds):
+                return ""
+            return match.group(0)
+
+        def _named_repl(match: re.Match[str]) -> str:
+            if _interface_command_is_available(dump_root, match.group(1)):
+                return match.group(0)
+            return ""
+
+        new_text = _RX_FORM_COMMAND_CONTROL.sub(_ctrl_repl, text)
+        new_text = item_rx.sub(_item_repl, new_text)
+        new_text = _RX_COMMAND_INTERFACE_BLOCK.sub(_named_repl, new_text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"командыФормы:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
 
 
 def _command_group_exists(dump_root: Path, value: str) -> bool:
@@ -1467,6 +1582,40 @@ def _ensure_referenced_command_groups(
         )
         if copied:
             done.extend(copied)
+    return done
+
+
+def _strip_missing_role_mentions(dump_root: Path) -> list[str]:
+    """Убирает Role.* из видимости команд и состава подсистем, если роли нет в выгрузке."""
+    done: list[str] = []
+    value_rx = re.compile(
+        r"[ \t]*<xr:Value name=\"Role\.([^\"]+)\">[^<]*</xr:Value>\s*\r?\n?"
+    )
+    item_rx = re.compile(
+        r"[ \t]*<xr:Item[^>]*>\s*Role\.([А-Яа-яЁёA-Za-z0-9_]+)\s*</xr:Item>\s*\r?\n?"
+    )
+
+    def _keep(name: str) -> bool:
+        return (dump_root / "Roles" / f"{name}.xml").is_file()
+
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() == "configuration.xml":
+            continue
+        try:
+            raw0 = xml_path.read_bytes()
+        except OSError:
+            continue
+        if b"Role." not in raw0:
+            continue
+        try:
+            text = raw0.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
+        new_text = value_rx.sub(lambda m: m.group(0) if _keep(m.group(1)) else "", text)
+        new_text = item_rx.sub(lambda m: m.group(0) if _keep(m.group(1)) else "", new_text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"роли:{xml_path.relative_to(dump_root).as_posix()}")
     return done
 
 
@@ -1506,6 +1655,8 @@ def _strip_unavailable_command_interface(dump_root: Path) -> list[str]:
         if new_text != text:
             _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
             done.append(f"командыИнтерфейса:{xml_path.relative_to(dump_root).as_posix()}")
+    done.extend(_strip_missing_role_mentions(dump_root))
+    done.extend(_strip_unavailable_form_command_names(dump_root))
     return done
 
 
@@ -1608,6 +1759,35 @@ def _write_minimal_cht_predefined(
     pred_path.write_text(text, encoding="utf-8")
 
 
+def _cht_predefined_type_block(cht_text: str) -> str:
+    """Тип предопределённого элемента — подмножество Type плана, с теми же квалификаторами строки."""
+    fallback = (
+        "<Type>\n\t\t\t<v8:Type>xs:string</v8:Type>\n"
+        "\t\t\t<v8:StringQualifiers>\n"
+        "\t\t\t\t<v8:Length>150</v8:Length>\n"
+        "\t\t\t\t<v8:AllowedLength>Variable</v8:AllowedLength>\n"
+        "\t\t\t</v8:StringQualifiers>\n\t\t</Type>"
+    )
+    props_m = re.search(r"<Properties>(.*?)</Properties>", cht_text, re.DOTALL)
+    blob = props_m.group(1) if props_m else ""
+    cut = blob.find("<StandardAttributes")
+    head = blob if cut < 0 else blob[:cut]
+    type_m = re.search(r"(?s)<Type>.*?</Type>", head)
+    if not type_m or "xs:string" not in type_m.group(0):
+        return fallback
+    block = type_m.group(0)
+    if "cfg:" not in block:
+        return block
+    quals = re.search(r"(?s)<v8:StringQualifiers>.*?</v8:StringQualifiers>", block)
+    if quals:
+        return (
+            "<Type>\n\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t\t"
+            + quals.group(0)
+            + "\n\t\t</Type>"
+        )
+    return "<Type>\n\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t</Type>"
+
+
 def _align_cht_predefined_with_plan_type(
     dump_root: Path,
     reference_root: Path | None,
@@ -1624,7 +1804,6 @@ def _align_cht_predefined_with_plan_type(
     if not cht_dir.is_dir():
         return done
     needed = _collect_cht_predefined_ref_names(dump_root)
-    string_type_block = f"<Type>\n\t\t\t{_CHT_PREDEFINED_STRING_TYPE}\n\t\t</Type>"
     for xml_path in cht_dir.glob("*.xml"):
         pred = cht_dir / xml_path.stem / "Ext" / "Predefined.xml"
         if xml_path.stem not in needed:
@@ -1641,6 +1820,9 @@ def _align_cht_predefined_with_plan_type(
         if new_cht != cht_text:
             _write_dump_xml_preserving_bom(xml_path, new_cht, raw_cht)
             done.append(f"типПВХстрока:{xml_path.name}")
+        type_block = _cht_predefined_type_block(new_cht)
+        type_inner_m = re.search(r"(?s)<Type>(.*)</Type>", type_block)
+        type_inner = type_inner_m.group(1).strip() if type_inner_m else _CHT_PREDEFINED_STRING_TYPE
         if not pred.is_file() and reference_root is not None:
             done.extend(
                 _copy_object_ext_bits_from_reference(
@@ -1653,7 +1835,7 @@ def _align_cht_predefined_with_plan_type(
             )
         if not pred.is_file():
             _write_minimal_cht_predefined(
-                pred, needed[xml_path.stem], _CHT_PREDEFINED_STRING_TYPE, dump_root=dump_root
+                pred, needed[xml_path.stem], type_inner, dump_root=dump_root
             )
             done.append(f"предопрПВХсозд:{pred.relative_to(dump_root).as_posix()}")
             continue
@@ -1662,7 +1844,7 @@ def _align_cht_predefined_with_plan_type(
             pred_text = raw0.decode("utf-8-sig")
         except (OSError, UnicodeDecodeError):
             continue
-        new_text = re.sub(r"(?s)<Type>.*?</Type>", string_type_block, pred_text)
+        new_text = re.sub(r"(?s)<Type>.*?</Type>", lambda _m: type_block, pred_text)
         if new_text != pred_text:
             _write_dump_xml_preserving_bom(pred, new_text, raw0)
             done.append(f"предопрПВХтип:{pred.relative_to(dump_root).as_posix()}")
@@ -1692,6 +1874,1357 @@ def _strip_unavailable_ext_dimension_types(dump_root: Path) -> list[str]:
         if new_text != text:
             _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
             done.append(f"субконто:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+_FRAGMENT_REGISTRAR_DOCUMENT = "РегистраторФрагмента"
+_FILTER_CONTENT_DOCUMENT = "ОтборФрагмента"
+_FILTER_CONTENT_ATTRIBUTE = "ПолеОтбора"
+
+_RX_COMMON_MODULE_CALL = re.compile(
+    r"<(MethodName|Handler)>\s*CommonModule\.([А-Яа-яЁёA-Za-z0-9_]+)\.([А-Яа-яЁёA-Za-z0-9_]+)\s*</\1>"
+)
+_RX_BSL_ROUTINE = re.compile(
+    r"(?im)^[ \t]*(?:Процедура|Функция|Procedure|Function)\s+"
+    r"([А-Яа-яЁёA-Za-z_][А-Яа-яЁёA-Za-z0-9_]*)\b"
+)
+_RX_FORM_DATA_PATH = re.compile(
+    r"<DataPath[^>]*>\s*([^<]+?)\s*</DataPath>",
+    re.IGNORECASE,
+)
+_RX_FORM_CONTROL_WITH_DATAPATH = re.compile(
+    r"[ \t]*<(LabelField|InputField|CheckBoxField|PictureField|RadioButtonField|CalendarField)\b[^>]*>"
+    r"(?:(?!</\1>).)*</\1>[ \t]*\r?\n?",
+    re.DOTALL,
+)
+_JOURNAL_ALWAYS_FIELDS = frozenset(
+    {
+        "Ref",
+        "Date",
+        "Number",
+        "Posted",
+        "DeletionMark",
+        "Type",
+        "Ссылка",
+        "Дата",
+        "Номер",
+        "Проведен",
+        "ПометкаУдаления",
+        "Тип",
+    }
+)
+_DL_SYNTH_FOLDERS = {
+    "BusinessProcess": "BusinessProcesses",
+    "Task": "Tasks",
+    "ChartOfCharacteristicTypes": "ChartsOfCharacteristicTypes",
+}
+_REPORT_FORM_TYPE_BY_PROP = {
+    "DefaultForm": "Main",
+    "AuxiliaryForm": "Main",
+    "DefaultObjectForm": "Main",
+    "DefaultListForm": "Main",
+    "DefaultChoiceForm": "Main",
+    "DefaultSettingsForm": "Settings",
+    "AuxiliarySettingsForm": "Settings",
+    "DefaultVariantForm": "Variant",
+    "AuxiliaryVariantForm": "Variant",
+}
+_RX_COMMON_FORM_PROP = re.compile(
+    r"<(" + "|".join(_REPORT_FORM_TYPE_BY_PROP) + r")>\s*CommonForm\.([А-Яа-яЁёA-Za-z0-9_]+)\s*</\1>"
+)
+
+
+def _write_utf8_bom(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    if not data.startswith(b"\xef\xbb\xbf"):
+        data = b"\xef\xbb\xbf" + data
+    path.write_bytes(data)
+
+
+def _meta_xmlns(fmt: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" '
+        'xmlns:app="http://v8.1c.ru/8.2/managed-application/core" '
+        'xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" '
+        'xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" '
+        'xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" '
+        'xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" '
+        'xmlns:style="http://v8.1c.ru/8.1/data/ui/style" '
+        'xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" '
+        'xmlns:v8="http://v8.1c.ru/8.1/data/core" '
+        'xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" '
+        'xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" '
+        'xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" '
+        'xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" '
+        'xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" '
+        'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
+        'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        f'version="{fmt}">\n'
+    )
+
+
+def _insert_into_child_objects(text: str, fragment: str) -> str | None:
+    """Вставка в ChildObjects самого объекта, не табличной части (последний закрывающий тег)."""
+    last = text.rfind("</ChildObjects>")
+    if last >= 0:
+        return text[:last] + fragment + text[last:]
+    closers = list(re.finditer(r"<ChildObjects\s*/>", text))
+    if not closers:
+        return None
+    hit = closers[-1]
+    return (
+        text[: hit.start()]
+        + "<ChildObjects>\n"
+        + fragment
+        + "\t\t</ChildObjects>"
+        + text[hit.end() :]
+    )
+
+
+def _attribute_fragment(name: str, type_xml: str) -> str:
+    return (
+        f'\t\t\t<Attribute uuid="{uuid.uuid4()}">\n'
+        "\t\t\t\t<Properties>\n"
+        f"\t\t\t\t\t<Name>{name}</Name>\n"
+        "\t\t\t\t\t<Synonym/>\n"
+        "\t\t\t\t\t<Comment/>\n"
+        f"\t\t\t\t\t{type_xml}\n"
+        "\t\t\t\t\t<PasswordMode>false</PasswordMode>\n"
+        "\t\t\t\t\t<Format/>\n"
+        "\t\t\t\t\t<EditFormat/>\n"
+        "\t\t\t\t\t<ToolTip/>\n"
+        "\t\t\t\t\t<MarkNegatives>false</MarkNegatives>\n"
+        "\t\t\t\t\t<Mask/>\n"
+        "\t\t\t\t\t<MultiLine>false</MultiLine>\n"
+        "\t\t\t\t\t<ExtendedEdit>false</ExtendedEdit>\n"
+        '\t\t\t\t\t<MinValue xsi:nil="true"/>\n'
+        '\t\t\t\t\t<MaxValue xsi:nil="true"/>\n'
+        "\t\t\t\t\t<FillFromFillingValue>false</FillFromFillingValue>\n"
+        '\t\t\t\t\t<FillValue xsi:nil="true"/>\n'
+        "\t\t\t\t\t<FillChecking>DontCheck</FillChecking>\n"
+        "\t\t\t\t\t<ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems>\n"
+        "\t\t\t\t\t<ChoiceParameterLinks/>\n"
+        "\t\t\t\t\t<ChoiceParameters/>\n"
+        "\t\t\t\t\t<QuickChoice>Auto</QuickChoice>\n"
+        "\t\t\t\t\t<CreateOnInput>Auto</CreateOnInput>\n"
+        "\t\t\t\t\t<ChoiceForm/>\n"
+        "\t\t\t\t\t<LinkByType/>\n"
+        "\t\t\t\t\t<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>\n"
+        "\t\t\t\t\t<Indexing>DontIndex</Indexing>\n"
+        "\t\t\t\t\t<FullTextSearch>DontUse</FullTextSearch>\n"
+        "\t\t\t\t\t<DataHistory>Use</DataHistory>\n"
+        "\t\t\t\t</Properties>\n"
+        "\t\t\t</Attribute>\n"
+    )
+
+
+def _metadata_declares_field(obj_text: str, field: str) -> bool:
+    esc = re.escape(field)
+    if re.search(rf'<xr:StandardAttribute name="{esc}"', obj_text):
+        return True
+    return bool(
+        re.search(
+            rf"<(?:Attribute|AddressingAttribute|Column|Dimension|Resource)\b[^>]*>\s*<Properties>\s*<Name>{esc}</Name>",
+            obj_text,
+        )
+    )
+
+
+def _standard_list_field_available(obj_text: str, tag: str, field: str) -> bool:
+    eng = _QUERY_ALIAS_TO_STANDARD_ATTR.get(field, field)
+    if eng in {"Ref", "DeletionMark"} or field in {"Ссылка", "ПометкаУдаления"}:
+        return True
+    if tag in {"Document", "BusinessProcess", "Task", "DocumentJournal"} and eng in {"Date", "Number"}:
+        return True
+    if tag in {"Document", "DocumentJournal"} and eng == "Posted":
+        return True
+    if tag == "DocumentJournal" and (eng == "Type" or field in {"Тип", "Type"}):
+        return True
+    if tag == "Task" and eng in {"Executed", "Description", "BusinessProcess", "RoutePoint"}:
+        return True
+    if tag == "BusinessProcess" and eng in {"Started", "Completed", "HeadTask"}:
+        return True
+    if tag == "ChartOfCharacteristicTypes" and (
+        eng == "ValueType" or field in {"ТипЗначения", "ValueType"}
+    ):
+        return True
+    if tag in {"Catalog", "ChartOfCharacteristicTypes"}:
+        if eng == "Description":
+            m = re.search(r"<DescriptionLength>(\d+)</DescriptionLength>", obj_text)
+            return bool(m and int(m.group(1)) > 0)
+        if eng == "Code":
+            m = re.search(r"<CodeLength>(\d+)</CodeLength>", obj_text)
+            return bool(m and int(m.group(1)) > 0)
+        if eng in {"Parent", "IsFolder"}:
+            return "<Hierarchical>true</Hierarchical>" in obj_text
+        if eng in {"Predefined", "PredefinedDataName"}:
+            return True
+    return False
+
+
+def _list_field_available(obj_text: str, tag: str, field: str) -> bool:
+    head = field.split(".", 1)[0]
+    if not head or head in _DYNAMIC_LIST_PLATFORM_FIELDS:
+        return True
+    header = re.sub(r"(?s)<TabularSection\b[^>]*>.*?</TabularSection>", "", obj_text)
+    if _metadata_declares_field(header, head):
+        return True
+    if tag == "DocumentJournal" and head in _JOURNAL_ALWAYS_FIELDS:
+        return True
+    return _standard_list_field_available(obj_text, tag, head)
+
+
+_RESERVED_SYNTH_FIELDS = frozenset(
+    {
+        "ТипЗначения",
+        "ValueType",
+        "Ссылка",
+        "Ref",
+        "Код",
+        "Code",
+        "Наименование",
+        "Description",
+        "Родитель",
+        "Parent",
+        "Владелец",
+        "Owner",
+        "ПометкаУдаления",
+        "DeletionMark",
+        "ЭтоГруппа",
+        "IsFolder",
+        "Предопределенный",
+        "Predefined",
+        "ИмяПредопределенныхДанных",
+        "PredefinedDataName",
+        "Номер",
+        "Number",
+        "Дата",
+        "Date",
+        "Проведен",
+        "Posted",
+        "ВедущаяЗадача",
+        "HeadTask",
+        "Стартован",
+        "Started",
+        "Завершен",
+        "Completed",
+        "Выполнена",
+        "Executed",
+        "БизнесПроцесс",
+        "BusinessProcess",
+        "ТочкаМаршрута",
+        "RoutePoint",
+    }
+)
+
+
+def _ensure_export_procedure(bsl_path: Path, proc_name: str) -> bool:
+    if bsl_path.is_file():
+        try:
+            text = bsl_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return False
+    else:
+        text = ""
+    if _RX_BSL_ROUTINE.search(text) and re.search(
+        rf"(?im)^[ \t]*(?:Процедура|Функция|Procedure|Function)\s+{re.escape(proc_name)}\b",
+        text,
+    ):
+        return False
+    addition = f"\r\nПроцедура {proc_name}() Экспорт\r\nКонецПроцедуры\r\n"
+    if not text.strip():
+        text = "// Автозаглушка\r\n" + addition.lstrip("\r\n")
+    else:
+        text = text.rstrip() + addition
+    _write_utf8_bom(bsl_path, text)
+    return True
+
+
+def _write_stub_common_module(dump_root: Path, name: str) -> None:
+    fmt = detect_dump_format_version(dump_root)
+    xml = (
+        _meta_xmlns(fmt)
+        + f'\t<CommonModule uuid="{uuid.uuid4()}">\n'
+        + "\t\t<Properties>\n"
+        + f"\t\t\t<Name>{name}</Name>\n"
+        + "\t\t\t<Synonym/>\n"
+        + "\t\t\t<Comment/>\n"
+        + "\t\t\t<Global>false</Global>\n"
+        + "\t\t\t<ClientManagedApplication>false</ClientManagedApplication>\n"
+        + "\t\t\t<Server>true</Server>\n"
+        + "\t\t\t<ExternalConnection>false</ExternalConnection>\n"
+        + "\t\t\t<ClientOrdinaryApplication>false</ClientOrdinaryApplication>\n"
+        + "\t\t\t<ServerCall>true</ServerCall>\n"
+        + "\t\t\t<Privileged>false</Privileged>\n"
+        + "\t\t\t<ReturnValuesReuse>DontUse</ReturnValuesReuse>\n"
+        + "\t\t</Properties>\n"
+        + "\t</CommonModule>\n"
+        + "</MetaDataObject>\n"
+    )
+    _write_utf8_bom(dump_root / "CommonModules" / f"{name}.xml", xml)
+    _ensure_child_in_configuration_xml(dump_root, "CommonModule", name)
+
+
+def _ensure_module_is_server(xml_path: Path) -> bool:
+    try:
+        raw0 = xml_path.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if "<Server>false</Server>" not in text:
+        return False
+    new_text = text.replace("<Server>false</Server>", "<Server>true</Server>", 1)
+    _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+    return True
+
+
+def _ensure_scheduled_job_module_methods(dump_root: Path) -> list[str]:
+    """MethodName/Handler CommonModule.X.Proc — пустая экспортная процедура в модуле."""
+    done: list[str] = []
+    calls: set[tuple[str, str]] = set()
+    for folder in ("ScheduledJobs", "EventSubscriptions"):
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for xml_path in base.glob("*.xml"):
+            try:
+                text = xml_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            for _tag, mod_name, proc_name in _RX_COMMON_MODULE_CALL.findall(text):
+                if _RX_MD_IDENTIFIER.match(mod_name) and _RX_MD_IDENTIFIER.match(proc_name):
+                    calls.add((mod_name, proc_name))
+    for mod_name, proc_name in sorted(calls):
+        mod_xml = dump_root / "CommonModules" / f"{mod_name}.xml"
+        if not mod_xml.is_file():
+            _write_stub_common_module(dump_root, mod_name)
+            done.append(f"модульМетода:CommonModules/{mod_name}.xml")
+        else:
+            bsl_existing = dump_root / "CommonModules" / mod_name / "Ext" / "Module.bsl"
+            stubby = True
+            if bsl_existing.is_file():
+                try:
+                    body = bsl_existing.read_text(encoding="utf-8-sig")
+                except OSError:
+                    body = ""
+                stubby = (not body.strip()) or ("Автозаглушка" in body) or len(body) < 500
+            if stubby and _ensure_module_is_server(mod_xml):
+                done.append(f"серверМодуля:CommonModules/{mod_name}.xml")
+        bsl = dump_root / "CommonModules" / mod_name / "Ext" / "Module.bsl"
+        if _ensure_export_procedure(bsl, proc_name):
+            done.append(f"процедура:{mod_name}.{proc_name}")
+    return done
+
+
+def _write_fragment_document(
+    dump_root: Path,
+    name: str,
+    register_items: list[tuple[str, str]],
+    *,
+    posting_allow: bool,
+    attribute_name: str = "",
+    attribute_type_xml: str = "",
+) -> None:
+    fmt = detect_dump_format_version(dump_root)
+    g = [str(uuid.uuid4()) for _ in range(11)]
+    std = "".join(
+        _std_attr_minimal(n, fmt) for n in ("Posted", "Ref", "DeletionMark", "Date", "Number")
+    )
+    records = "<RegisterRecords/>"
+    if register_items:
+        lines = [
+            f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">{kind}.{reg}</xr:Item>'
+            for kind, reg in register_items
+        ]
+        records = "<RegisterRecords>\n" + "\n".join(lines) + "\n\t\t\t</RegisterRecords>"
+    posting = "Allow" if posting_allow or register_items else "Deny"
+    child = "\t\t<ChildObjects/>"
+    if attribute_name and attribute_type_xml:
+        child = (
+            "\t\t<ChildObjects>\n"
+            + _attribute_fragment(attribute_name, attribute_type_xml)
+            + "\t\t</ChildObjects>"
+        )
+    xml = (
+        _meta_xmlns(fmt)
+        + f'\t<Document uuid="{g[0]}">\n'
+        + "\t\t<InternalInfo>\n"
+        + f'\t\t\t<xr:GeneratedType name="DocumentObject.{name}" category="Object">\n'
+        + f"\t\t\t\t<xr:TypeId>{g[1]}</xr:TypeId>\n"
+        + f"\t\t\t\t<xr:ValueId>{g[2]}</xr:ValueId>\n"
+        + "\t\t\t</xr:GeneratedType>\n"
+        + f'\t\t\t<xr:GeneratedType name="DocumentRef.{name}" category="Ref">\n'
+        + f"\t\t\t\t<xr:TypeId>{g[3]}</xr:TypeId>\n"
+        + f"\t\t\t\t<xr:ValueId>{g[4]}</xr:ValueId>\n"
+        + "\t\t\t</xr:GeneratedType>\n"
+        + f'\t\t\t<xr:GeneratedType name="DocumentSelection.{name}" category="Selection">\n'
+        + f"\t\t\t\t<xr:TypeId>{g[5]}</xr:TypeId>\n"
+        + f"\t\t\t\t<xr:ValueId>{g[6]}</xr:ValueId>\n"
+        + "\t\t\t</xr:GeneratedType>\n"
+        + f'\t\t\t<xr:GeneratedType name="DocumentList.{name}" category="List">\n'
+        + f"\t\t\t\t<xr:TypeId>{g[7]}</xr:TypeId>\n"
+        + f"\t\t\t\t<xr:ValueId>{g[8]}</xr:ValueId>\n"
+        + "\t\t\t</xr:GeneratedType>\n"
+        + f'\t\t\t<xr:GeneratedType name="DocumentManager.{name}" category="Manager">\n'
+        + f"\t\t\t\t<xr:TypeId>{g[9]}</xr:TypeId>\n"
+        + f"\t\t\t\t<xr:ValueId>{g[10]}</xr:ValueId>\n"
+        + "\t\t\t</xr:GeneratedType>\n"
+        + "\t\t</InternalInfo>\n"
+        + "\t\t<Properties>\n"
+        + f"\t\t\t<Name>{name}</Name>\n"
+        + "\t\t\t<Synonym/>\n"
+        + "\t\t\t<Comment/>\n"
+        + "\t\t\t<UseStandardCommands>true</UseStandardCommands>\n"
+        + "\t\t\t<Numerator/>\n"
+        + "\t\t\t<NumberType>String</NumberType>\n"
+        + "\t\t\t<NumberLength>9</NumberLength>\n"
+        + "\t\t\t<NumberAllowedLength>Variable</NumberAllowedLength>\n"
+        + "\t\t\t<NumberPeriodicity>Nonperiodical</NumberPeriodicity>\n"
+        + "\t\t\t<CheckUnique>true</CheckUnique>\n"
+        + "\t\t\t<Autonumbering>true</Autonumbering>\n"
+        + "\t\t\t<StandardAttributes>\n"
+        + std
+        + "\t\t\t</StandardAttributes>\n"
+        + "\t\t\t<Characteristics/>\n"
+        + "\t\t\t<BasedOn/>\n"
+        + "\t\t\t<InputByString>\n"
+        + f"\t\t\t\t<xr:Field>Document.{name}.StandardAttribute.Number</xr:Field>\n"
+        + "\t\t\t</InputByString>\n"
+        + "\t\t\t<CreateOnInput>Use</CreateOnInput>\n"
+        + "\t\t\t<SearchStringModeOnInputByString>Begin</SearchStringModeOnInputByString>\n"
+        + "\t\t\t<FullTextSearchOnInputByString>DontUse</FullTextSearchOnInputByString>\n"
+        + "\t\t\t<ChoiceDataGetModeOnInputByString>Directly</ChoiceDataGetModeOnInputByString>\n"
+        + "\t\t\t<DefaultObjectForm/>\n"
+        + "\t\t\t<DefaultListForm/>\n"
+        + "\t\t\t<DefaultChoiceForm/>\n"
+        + "\t\t\t<AuxiliaryObjectForm/>\n"
+        + "\t\t\t<AuxiliaryListForm/>\n"
+        + "\t\t\t<AuxiliaryChoiceForm/>\n"
+        + f"\t\t\t<Posting>{posting}</Posting>\n"
+        + f"\t\t\t<RealTimePosting>{posting}</RealTimePosting>\n"
+        + "\t\t\t<RegisterRecordsDeletion>AutoDeleteOnUnpost</RegisterRecordsDeletion>\n"
+        + "\t\t\t<RegisterRecordsWritingOnPost>WriteSelected</RegisterRecordsWritingOnPost>\n"
+        + "\t\t\t<SequenceFilling>AutoFillOff</SequenceFilling>\n"
+        + f"\t\t\t{records}\n"
+        + "\t\t\t<PostInPrivilegedMode>true</PostInPrivilegedMode>\n"
+        + "\t\t\t<UnpostInPrivilegedMode>true</UnpostInPrivilegedMode>\n"
+        + "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>\n"
+        + "\t\t\t<DataLockFields/>\n"
+        + "\t\t\t<DataLockControlMode>Managed</DataLockControlMode>\n"
+        + "\t\t\t<FullTextSearch>Use</FullTextSearch>\n"
+        + "\t\t\t<ObjectPresentation/>\n"
+        + "\t\t\t<ExtendedObjectPresentation/>\n"
+        + "\t\t\t<ListPresentation/>\n"
+        + "\t\t\t<ExtendedListPresentation/>\n"
+        + "\t\t\t<Explanation/>\n"
+        + "\t\t\t<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>\n"
+        + "\t\t\t<DataHistory>DontUse</DataHistory>\n"
+        + "\t\t\t<UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite>\n"
+        + "\t\t\t<ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>\n"
+        + "\t\t</Properties>\n"
+        + child
+        + "\n\t</Document>\n</MetaDataObject>\n"
+    )
+    _write_utf8_bom(dump_root / "Documents" / f"{name}.xml", xml)
+    _ensure_child_in_configuration_xml(dump_root, "Document", name)
+
+
+def _missing_recorder_registers(dump_root: Path, used: set[tuple[str, str]]) -> list[tuple[str, str]]:
+    missing: list[tuple[str, str]] = []
+    for folder, kind in (
+        ("AccumulationRegisters", "AccumulationRegister"),
+        ("AccountingRegisters", "AccountingRegister"),
+        ("CalculationRegisters", "CalculationRegister"),
+    ):
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for xml_path in sorted(base.glob("*.xml")):
+            key = (kind, xml_path.stem)
+            if key not in used:
+                missing.append(key)
+    return missing
+
+
+def _ensure_string_attribute(xml_path: Path, attr_name: str, type_xml: str) -> bool:
+    try:
+        raw0 = xml_path.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if _metadata_declares_field(text, attr_name):
+        return False
+    new_text = _insert_into_child_objects(text, _attribute_fragment(attr_name, type_xml))
+    if not new_text or new_text == text:
+        return False
+    _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+    return True
+
+
+def _criterion_type_xml(text: str) -> str:
+    m = re.search(r"<Type>.*?</Type>", text, re.DOTALL)
+    if m and "<v8:Type>" in m.group(0):
+        return m.group(0)
+    return "<Type><v8:Type>xs:string</v8:Type></Type>"
+
+
+def _filter_content_target_exists(dump_root: Path, ref: str) -> bool:
+    parts = ref.strip().split(".")
+    if len(parts) < 4:
+        return False
+    tag, obj_name, kind = parts[0], parts[1], parts[2]
+    folder = MD_TAG_TO_FOLDER.get(tag)
+    if not folder:
+        return False
+    path = dump_root / folder / f"{obj_name}.xml"
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    if kind == "Attribute" and len(parts) >= 4:
+        return _metadata_declares_field(text, parts[3])
+    if kind == "TabularSection" and len(parts) >= 6 and parts[4] == "Attribute":
+        ts_name, attr_name = parts[3], parts[5]
+        for block in re.findall(r"<TabularSection\b[^>]*>.*?</TabularSection>", text, re.DOTALL):
+            if re.search(rf"<Name>{re.escape(ts_name)}</Name>", block) and re.search(
+                rf"<Name>{re.escape(attr_name)}</Name>", block
+            ):
+                return True
+        return False
+    return False
+
+
+def _repair_filter_criterion_content(dump_root: Path) -> list[str]:
+    done: list[str] = []
+    base = dump_root / "FilterCriteria"
+    if not base.is_dir():
+        return done
+    for xml_path in base.glob("*.xml"):
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        content_m = re.search(r"<Content\b[^>]*>(.*?)</Content>|<Content\s*/>", text, re.DOTALL)
+        if content_m is None:
+            continue
+        inner = content_m.group(1) or ""
+
+        def _keep_item(match: re.Match[str]) -> str:
+            if _filter_content_target_exists(dump_root, match.group(1)):
+                return match.group(0)
+            return ""
+
+        new_inner = re.sub(
+            r"[ \t]*<xr:Item[^>]*>\s*([^<]+)\s*</xr:Item>\s*\r?\n?",
+            _keep_item,
+            inner,
+        )
+        if re.search(r"<xr:Item\b", new_inner):
+            if new_inner != inner:
+                new_text = text[: content_m.start()] + "<Content>" + new_inner + "</Content>" + text[content_m.end() :]
+                if content_m.group(0).endswith("/>"):
+                    new_text = text
+                _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+                done.append(f"составОтбора:{xml_path.name}")
+            continue
+        host = _first_document_name_in_dump(dump_root) or _FILTER_CONTENT_DOCUMENT
+        host_path = dump_root / "Documents" / f"{host}.xml"
+        type_xml = _criterion_type_xml(text)
+        if not host_path.is_file():
+            _write_fragment_document(
+                dump_root,
+                host,
+                [],
+                posting_allow=False,
+                attribute_name=_FILTER_CONTENT_ATTRIBUTE,
+                attribute_type_xml=type_xml,
+            )
+        else:
+            _ensure_string_attribute(host_path, _FILTER_CONTENT_ATTRIBUTE, type_xml)
+        item = (
+            "\n\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">"
+            f"Document.{host}.Attribute.{_FILTER_CONTENT_ATTRIBUTE}</xr:Item>\n\t\t\t"
+        )
+        new_text = (
+            text[: content_m.start()]
+            + "<Content>"
+            + item
+            + "</Content>"
+            + text[content_m.end() :]
+        )
+        _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+        done.append(f"составОтбора:{xml_path.name}->{host}")
+    return done
+
+
+def _minimal_common_form_xml(dump_root: Path, name: str) -> str:
+    fmt = detect_dump_format_version(dump_root)
+    return (
+        _meta_xmlns(fmt)
+        + f'\t<CommonForm uuid="{uuid.uuid4()}">\n'
+        + "\t\t<Properties>\n"
+        + f"\t\t\t<Name>{name}</Name>\n"
+        + "\t\t\t<Synonym/>\n"
+        + "\t\t\t<Comment/>\n"
+        + "\t\t\t<FormType>Managed</FormType>\n"
+        + "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>\n"
+        + "\t\t\t<UsePurposes>\n"
+        + '\t\t\t\t<v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value>\n'
+        + "\t\t\t</UsePurposes>\n"
+        + "\t\t\t<UseStandardCommands>false</UseStandardCommands>\n"
+        + "\t\t\t<ExtendedPresentation/>\n"
+        + "\t\t\t<Explanation/>\n"
+        + "\t\t</Properties>\n"
+        + "\t</CommonForm>\n"
+        + "</MetaDataObject>\n"
+    )
+
+
+def _minimal_managed_form_xml(fmt: str, report_form_type: str) -> str:
+    report_bits = ""
+    if report_form_type:
+        report_bits = f"\t<ReportFormType>{report_form_type}</ReportFormType>\n"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" '
+        'xmlns:app="http://v8.1c.ru/8.2/managed-application/core" '
+        'xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" '
+        'xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" '
+        'xmlns:dcssch="http://v8.1c.ru/8.1/data-composition-system/schema" '
+        'xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" '
+        'xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" '
+        'xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" '
+        'xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette" '
+        'xmlns:style="http://v8.1c.ru/8.1/data/ui/style" '
+        'xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" '
+        'xmlns:v8="http://v8.1c.ru/8.1/data/core" '
+        'xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" '
+        'xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" '
+        'xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" '
+        'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
+        'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        f'version="{fmt}">\n'
+        + report_bits
+        + '\t<AutoCommandBar name="" id="-1"/>\n'
+        + "\t<Attributes/>\n"
+        + "</Form>\n"
+    )
+
+
+def _ensure_referenced_report_common_forms(dump_root: Path) -> list[str]:
+    done: list[str] = []
+    wanted: dict[str, str] = {}
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() in {"configuration.xml", "configdumpinfo.xml"}:
+            continue
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if "CommonForm." not in text:
+            continue
+        for prop, form_name in _RX_COMMON_FORM_PROP.findall(text):
+            kind = _REPORT_FORM_TYPE_BY_PROP.get(prop, "")
+            prev = wanted.get(form_name)
+            if prev is None or (prev != "Main" and kind == "Main"):
+                wanted[form_name] = kind
+    if not wanted:
+        return done
+    fmt = detect_dump_format_version(dump_root)
+    for form_name, report_kind in sorted(wanted.items()):
+        xml_path = dump_root / "CommonForms" / f"{form_name}.xml"
+        form_xml = dump_root / "CommonForms" / form_name / "Ext" / "Form.xml"
+        if not xml_path.is_file():
+            _write_utf8_bom(xml_path, _minimal_common_form_xml(dump_root, form_name))
+            _ensure_child_in_configuration_xml(dump_root, "CommonForm", form_name)
+            done.append(f"общаяФорма:{form_name}")
+        if not form_xml.is_file():
+            _write_utf8_bom(form_xml, _minimal_managed_form_xml(fmt, report_kind))
+            done.append(f"общаяФормаФайл:{form_name}")
+    return done
+
+
+def _dynamic_list_bindings(form_text: str) -> list[tuple[str, str, str]]:
+    found: list[tuple[str, str, str]] = []
+    for m in _RX_DYNAMIC_LIST_ATTR.finditer(form_text):
+        pair = _pair_from_md_object_ref(m.group(2).strip())
+        if pair:
+            found.append((m.group(1), pair[0], pair[1]))
+    return found
+
+
+_QUERY_RU_FOLDERS: tuple[tuple[str, str], ...] = (
+    ("РегистрСведений", "InformationRegisters"),
+    ("РегистрНакопления", "AccumulationRegisters"),
+    ("РегистрБухгалтерии", "AccountingRegisters"),
+    ("РегистрРасчета", "CalculationRegisters"),
+    ("ПланВидовХарактеристик", "ChartsOfCharacteristicTypes"),
+    ("ПланВидовРасчета", "ChartsOfCalculationTypes"),
+    ("ПланСчетов", "ChartsOfAccounts"),
+    ("ЖурналДокументов", "DocumentJournals"),
+    ("БизнесПроцесс", "BusinessProcesses"),
+    ("Справочник", "Catalogs"),
+    ("Документ", "Documents"),
+    ("Перечисление", "Enums"),
+    ("Константа", "Constants"),
+    ("Задача", "Tasks"),
+)
+
+_RELAX_LIST_SPECS: tuple[tuple[str, str], ...] = (
+    ("DocumentJournals", "DocumentJournal"),
+    ("Documents", "Document"),
+    ("Catalogs", "Catalog"),
+    ("BusinessProcesses", "BusinessProcess"),
+    ("Tasks", "Task"),
+    ("ChartsOfCharacteristicTypes", "ChartOfCharacteristicTypes"),
+)
+
+
+def _query_text_unusable(dump_root: Path, obj_text: str, tag: str, query: str) -> bool:
+    for ru, folder in _QUERY_RU_FOLDERS:
+        for name in re.findall(rf"(?<![\w.]){ru}\.([А-Яа-яЁёA-Za-z0-9_]+)", query):
+            if not (dump_root / folder / f"{name}.xml").is_file():
+                return True
+    for fm in re.finditer(r"\.([А-Яа-яЁёA-Za-z_][А-Яа-яЁёA-Za-z0-9_]*)", query):
+        if not _list_field_available(obj_text, tag, fm.group(1)):
+            return True
+    return False
+
+
+def _relax_dynamic_list_forms(dump_root: Path) -> list[str]:
+    """Снимает ручной запрос и Список.*, если поля нет ни в метаданных, ни в живом запросе."""
+    done: list[str] = []
+    for folder, tag in _RELAX_LIST_SPECS:
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for obj_xml in base.glob("*.xml"):
+            try:
+                obj_text = obj_xml.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            obj_name = obj_xml.stem
+            forms_root = base / obj_name / "Forms"
+            if not forms_root.is_dir():
+                continue
+            for form_xml in forms_root.rglob("Form.xml"):
+                try:
+                    raw0 = form_xml.read_bytes()
+                    text = raw0.decode("utf-8-sig")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                bindings = [
+                    (list_name, btag, obj)
+                    for list_name, btag, obj in _dynamic_list_bindings(text)
+                    if btag == tag and obj == obj_name
+                ]
+                if not bindings and f"{tag}.{obj_name}" not in text:
+                    continue
+                list_names = {b[0] for b in bindings} or {"Список"}
+                kept_aliases: set[str] = set()
+
+                def _settings_repl(match: re.Match[str]) -> str:
+                    block = match.group(0)
+                    if f"{tag}.{obj_name}" not in block:
+                        return block
+                    qt = re.search(r"<QueryText>(.*?)</QueryText>", block, re.DOTALL)
+                    if not qt:
+                        return block
+                    query = qt.group(1)
+                    if _query_text_unusable(dump_root, obj_text, tag, query):
+                        block = block.replace(
+                            "<ManualQuery>true</ManualQuery>",
+                            "<ManualQuery>false</ManualQuery>",
+                        )
+                        return re.sub(
+                            r"<QueryText>.*?</QueryText>",
+                            "<QueryText/>",
+                            block,
+                            flags=re.DOTALL,
+                        )
+                    kept_aliases.update(
+                        re.findall(
+                            r"(?i)\bКАК\s+([А-Яа-яЁёA-Za-z_][А-Яа-яЁёA-Za-z0-9_]*)",
+                            query,
+                        )
+                    )
+                    return block
+
+                new_text = re.sub(
+                    r"<Settings\b[^>]*>.*?</Settings>",
+                    _settings_repl,
+                    text,
+                    flags=re.DOTALL,
+                )
+
+                def _field_ok(field: str) -> bool:
+                    head = field.split(".", 1)[0]
+                    if head in kept_aliases:
+                        return True
+                    return _list_field_available(obj_text, tag, head)
+
+                def _bound_field(path: str) -> str | None:
+                    for list_name in list_names:
+                        prefix = list_name + "."
+                        if path.startswith(prefix):
+                            return path[len(prefix) :]
+                        current = f"Items.{list_name}.CurrentData."
+                        if path.startswith(current):
+                            return path[len(current) :]
+                    return None
+
+                def _control_repl(match: re.Match[str]) -> str:
+                    block = match.group(0)
+                    dp = _RX_FORM_DATA_PATH.search(block)
+                    if not dp:
+                        return block
+                    field = _bound_field(dp.group(1).strip())
+                    if field is not None and not _field_ok(field):
+                        return ""
+                    return block
+
+                new_text = _RX_FORM_CONTROL_WITH_DATAPATH.sub(_control_repl, new_text)
+
+                def _use_always_repl(match: re.Match[str]) -> str:
+                    field = _bound_field(match.group(1).strip())
+                    if field is not None and not _field_ok(field):
+                        return ""
+                    return match.group(0)
+
+                new_text = re.sub(
+                    r"[ \t]*<Field>([^<]+)</Field>\s*\r?\n?",
+                    _use_always_repl,
+                    new_text,
+                )
+
+                def _rowpic_repl(match: re.Match[str]) -> str:
+                    field = _bound_field(match.group(1).strip())
+                    if field is not None and not _field_ok(field):
+                        return ""
+                    return match.group(0)
+
+                new_text = re.sub(
+                    r"[ \t]*<RowPictureDataPath>([^<]+)</RowPictureDataPath>\s*\r?\n?",
+                    _rowpic_repl,
+                    new_text,
+                )
+                if new_text != text:
+                    _write_dump_xml_preserving_bom(form_xml, new_text, raw0)
+                    done.append(f"поляСписка:{form_xml.relative_to(dump_root).as_posix()}")
+    return done
+
+
+def _clean_stripped_journal_list_forms(dump_root: Path) -> list[str]:
+    return _relax_dynamic_list_forms(dump_root)
+
+
+def _synthesize_dynamic_list_object_fields(dump_root: Path) -> list[str]:
+    """Недостающие поля списка БП/задачи/ПВХ — реквизит xs:string."""
+    done: list[str] = []
+    needed: dict[tuple[str, str], set[str]] = {}
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            text = form_xml.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        bindings = _dynamic_list_bindings(text)
+        if not bindings:
+            continue
+        for list_name, tag, obj_name in bindings:
+            if tag not in _DL_SYNTH_FOLDERS:
+                continue
+            folder = _DL_SYNTH_FOLDERS[tag]
+            obj_path = dump_root / folder / f"{obj_name}.xml"
+            if not obj_path.is_file():
+                continue
+            try:
+                obj_text = obj_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            for dp in _RX_FORM_DATA_PATH.findall(text):
+                path = dp.strip()
+                prefix = list_name + "."
+                if not path.startswith(prefix):
+                    continue
+                field = path[len(prefix) :].split(".", 1)[0]
+                if not field or not _RX_MD_IDENTIFIER.match(field):
+                    continue
+                if field in _RESERVED_SYNTH_FIELDS:
+                    continue
+                if _list_field_available(obj_text, tag, field):
+                    continue
+                needed.setdefault((tag, obj_name), set()).add(field)
+    type_xml = "<Type><v8:Type>xs:string</v8:Type></Type>"
+    for (tag, obj_name), fields in sorted(needed.items()):
+        folder = _DL_SYNTH_FOLDERS[tag]
+        obj_path = dump_root / folder / f"{obj_name}.xml"
+        for field in sorted(fields):
+            if _ensure_string_attribute(obj_path, field, type_xml):
+                done.append(f"полеСписка:{tag}.{obj_name}.{field}")
+    return done
+
+
+def _http_root_token(name: str, used: set[str]) -> str:
+    base = "stub-" + re.sub(r"[^0-9A-Za-z_]", "", name)
+    if len(base) <= 5:
+        base = "stub-" + uuid.uuid4().hex[:8]
+    token = base
+    n = 2
+    while token.lower() in used:
+        token = f"{base}{n}"
+        n += 1
+    used.add(token.lower())
+    return token
+
+
+def _uniquify_http_service_root_urls(dump_root: Path) -> list[str]:
+    folder = dump_root / "HTTPServices"
+    if not folder.is_dir():
+        return []
+    rows: list[tuple[Path, bytes, str, str]] = []
+    for xml_path in sorted(folder.glob("*.xml")):
+        try:
+            raw0 = xml_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        m = re.search(r"<RootURL>([^<]*)</RootURL>", text)
+        rows.append((xml_path, raw0, text, (m.group(1).strip() if m else "")))
+    counts: dict[str, int] = {}
+    for _p, _r, _t, url in rows:
+        if url:
+            counts[url.lower()] = counts.get(url.lower(), 0) + 1
+    used: set[str] = set()
+    done: list[str] = []
+    for xml_path, raw0, text, url in rows:
+        clash = (not url) or url.lower() == "stub" or counts.get(url.lower(), 0) > 1 or url.lower() in used
+        if not clash:
+            used.add(url.lower())
+            continue
+        token = _http_root_token(xml_path.stem, used)
+        if re.search(r"<RootURL>[^<]*</RootURL>", text):
+            new_text = re.sub(r"<RootURL>[^<]*</RootURL>", f"<RootURL>{token}</RootURL>", text, count=1)
+        else:
+            new_text = text.replace("</Properties>", f"<RootURL>{token}</RootURL>\n\t\t\t</Properties>", 1)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"rootURL:{xml_path.name}->{token}")
+    return done
+
+
+_DOC_NESTED_UNIVERSAL = frozenset(
+    {
+        "Ссылка",
+        "Ref",
+        "Номер",
+        "Number",
+        "Дата",
+        "Date",
+        "Проведен",
+        "Posted",
+        "ПометкаУдаления",
+        "DeletionMark",
+    }
+)
+
+
+def _strip_nested_document_datapaths(dump_root: Path) -> list[str]:
+    """Убирает Дерево.Документ.Реквизит, если это не стандартное поле документа."""
+    done: list[str] = []
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            raw0 = form_xml.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if ".Документ." not in text:
+            continue
+
+        def _ctrl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            for dp in _RX_FORM_DATA_PATH.findall(block):
+                tail = re.search(
+                    r"\.Документ\.([А-Яа-яЁёA-Za-z_][А-Яа-яЁёA-Za-z0-9_]*)$",
+                    dp.strip(),
+                )
+                if tail and tail.group(1) not in _DOC_NESTED_UNIVERSAL:
+                    return ""
+            return block
+
+        new_text = _RX_FORM_CONTROL_WITH_DATAPATH.sub(_ctrl, text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(form_xml, new_text, raw0)
+            done.append(f"путьДокумента:{form_xml.relative_to(dump_root).as_posix()}")
+    return done
+
+
+_DEEP_PATH_KEEP = frozenset(
+    {
+        "Ref",
+        "Ссылка",
+        "Code",
+        "Код",
+        "Description",
+        "Наименование",
+        "DeletionMark",
+        "ПометкаУдаления",
+        "Number",
+        "Номер",
+        "Date",
+        "Дата",
+    }
+)
+
+
+def _strip_deep_reference_datapaths(dump_root: Path) -> list[str]:
+    """Убирает Объект.ТЧ.Реквизит.ПолеСсылки, если это не стандартное поле ссылки."""
+    done: list[str] = []
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            raw0 = form_xml.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text.count(".") < 3:
+            continue
+
+        def _ctrl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            for dp in _RX_FORM_DATA_PATH.findall(block):
+                parts = dp.strip().split(".")
+                if len(parts) >= 4 and parts[0] != "Items" and parts[-1] not in _DEEP_PATH_KEEP:
+                    return ""
+            return block
+
+        new_text = _RX_FORM_CONTROL_WITH_DATAPATH.sub(_ctrl, text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(form_xml, new_text, raw0)
+            done.append(f"глубокийПуть:{form_xml.relative_to(dump_root).as_posix()}")
+    return done
+
+
+def _write_minimal_chart_of_characteristic_types(dump_root: Path, name: str) -> None:
+    fmt = detect_dump_format_version(dump_root)
+    g = [str(uuid.uuid4()) for _ in range(13)]
+    cats = (
+        ("ChartOfCharacteristicTypesObject", "Object"),
+        ("ChartOfCharacteristicTypesRef", "Ref"),
+        ("ChartOfCharacteristicTypesSelection", "Selection"),
+        ("ChartOfCharacteristicTypesList", "List"),
+        ("Characteristic", "Characteristic"),
+        ("ChartOfCharacteristicTypesManager", "Manager"),
+    )
+    internal = "".join(
+        f'\t\t\t<xr:GeneratedType name="{pref}.{name}" category="{cat}">\n'
+        f"\t\t\t\t<xr:TypeId>{g[i * 2]}</xr:TypeId>\n"
+        f"\t\t\t\t<xr:ValueId>{g[i * 2 + 1]}</xr:ValueId>\n"
+        "\t\t\t</xr:GeneratedType>\n"
+        for i, (pref, cat) in enumerate(cats)
+    )
+    std = "".join(
+        _std_attr_minimal(n, fmt)
+        for n in (
+            "PredefinedDataName",
+            "ValueType",
+            "Description",
+            "Code",
+            "IsFolder",
+            "Parent",
+            "Predefined",
+            "DeletionMark",
+            "Ref",
+        )
+    )
+    xml = (
+        _meta_xmlns(fmt)
+        + f'\t<ChartOfCharacteristicTypes uuid="{g[12]}">\n'
+        + "\t\t<InternalInfo>\n"
+        + internal
+        + "\t\t</InternalInfo>\n"
+        + "\t\t<Properties>\n"
+        + f"\t\t\t<Name>{name}</Name>\n"
+        + "\t\t\t<Synonym/>\n"
+        + "\t\t\t<Comment/>\n"
+        + "\t\t\t<UseStandardCommands>false</UseStandardCommands>\n"
+        + "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>\n"
+        + "\t\t\t<CharacteristicExtValues/>\n"
+        + "\t\t\t<Type>\n"
+        + "\t\t\t\t<v8:Type>xs:string</v8:Type>\n"
+        + "\t\t\t\t<v8:StringQualifiers>\n"
+        + "\t\t\t\t\t<v8:Length>150</v8:Length>\n"
+        + "\t\t\t\t\t<v8:AllowedLength>Variable</v8:AllowedLength>\n"
+        + "\t\t\t\t</v8:StringQualifiers>\n"
+        + "\t\t\t</Type>\n"
+        + "\t\t\t<Hierarchical>false</Hierarchical>\n"
+        + "\t\t\t<FoldersOnTop>true</FoldersOnTop>\n"
+        + "\t\t\t<CodeLength>9</CodeLength>\n"
+        + "\t\t\t<CodeAllowedLength>Variable</CodeAllowedLength>\n"
+        + "\t\t\t<DescriptionLength>150</DescriptionLength>\n"
+        + "\t\t\t<CodeSeries>WholeCharacteristicKind</CodeSeries>\n"
+        + "\t\t\t<CheckUnique>false</CheckUnique>\n"
+        + "\t\t\t<Autonumbering>false</Autonumbering>\n"
+        + "\t\t\t<DefaultPresentation>AsDescription</DefaultPresentation>\n"
+        + "\t\t\t<StandardAttributes>\n"
+        + std
+        + "\t\t\t</StandardAttributes>\n"
+        + "\t\t\t<Characteristics/>\n"
+        + "\t\t\t<PredefinedDataUpdate>Auto</PredefinedDataUpdate>\n"
+        + "\t\t\t<EditType>InList</EditType>\n"
+        + "\t\t\t<QuickChoice>false</QuickChoice>\n"
+        + "\t\t\t<ChoiceMode>BothWays</ChoiceMode>\n"
+        + "\t\t\t<InputByString/>\n"
+        + "\t\t\t<CreateOnInput>DontUse</CreateOnInput>\n"
+        + "\t\t\t<SearchStringModeOnInputByString>Begin</SearchStringModeOnInputByString>\n"
+        + "\t\t\t<ChoiceDataGetModeOnInputByString>Directly</ChoiceDataGetModeOnInputByString>\n"
+        + "\t\t\t<FullTextSearchOnInputByString>DontUse</FullTextSearchOnInputByString>\n"
+        + "\t\t\t<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>\n"
+        + "\t\t\t<DefaultObjectForm/>\n"
+        + "\t\t\t<DefaultFolderForm/>\n"
+        + "\t\t\t<DefaultListForm/>\n"
+        + "\t\t\t<DefaultChoiceForm/>\n"
+        + "\t\t\t<DefaultFolderChoiceForm/>\n"
+        + "\t\t\t<AuxiliaryObjectForm/>\n"
+        + "\t\t\t<AuxiliaryFolderForm/>\n"
+        + "\t\t\t<AuxiliaryListForm/>\n"
+        + "\t\t\t<AuxiliaryChoiceForm/>\n"
+        + "\t\t\t<AuxiliaryFolderChoiceForm/>\n"
+        + "\t\t\t<BasedOn/>\n"
+        + "\t\t\t<DataLockFields/>\n"
+        + "\t\t\t<DataLockControlMode>Automatic</DataLockControlMode>\n"
+        + "\t\t\t<FullTextSearch>DontUse</FullTextSearch>\n"
+        + "\t\t\t<ObjectPresentation/>\n"
+        + "\t\t\t<ExtendedObjectPresentation/>\n"
+        + "\t\t\t<ListPresentation/>\n"
+        + "\t\t\t<ExtendedListPresentation/>\n"
+        + "\t\t\t<Explanation/>\n"
+        + "\t\t\t<DataHistory>DontUse</DataHistory>\n"
+        + "\t\t\t<UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite>\n"
+        + "\t\t\t<ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>\n"
+        + "\t\t</Properties>\n"
+        + "\t\t<ChildObjects/>\n"
+        + "\t</ChartOfCharacteristicTypes>\n"
+        + "</MetaDataObject>\n"
+    )
+    folder = dump_root / "ChartsOfCharacteristicTypes"
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_utf8_bom(folder / f"{name}.xml", xml)
+    _ensure_child_in_configuration_xml(dump_root, "ChartOfCharacteristicTypes", name)
+
+
+def _ensure_ext_dimension_characteristic_plans(dump_root: Path) -> list[str]:
+    """План счетов с субконто требует существующий план видов характеристик."""
+    done: list[str] = []
+    coa = dump_root / "ChartsOfAccounts"
+    if not coa.is_dir():
+        return done
+    names: set[str] = set()
+    for xml_path in coa.glob("*.xml"):
+        try:
+            text = xml_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        names.update(
+            re.findall(
+                r"<ExtDimensionTypes>\s*ChartOfCharacteristicTypes\.([А-Яа-яЁёA-Za-z0-9_]+)\s*</ExtDimensionTypes>",
+                text,
+            )
+        )
+    for name in sorted(names):
+        if (dump_root / "ChartsOfCharacteristicTypes" / f"{name}.xml").is_file():
+            continue
+        if not _RX_MD_IDENTIFIER.match(name):
+            continue
+        _write_minimal_chart_of_characteristic_types(dump_root, name)
+        done.append(f"субконтоПВХ:{name}")
+    return done
+
+
+def _dotted_metadata_ref_exists(dump_root: Path, ref: str) -> bool:
+    parts = [p for p in ref.strip().split(".") if p]
+    if len(parts) < 2:
+        return True
+    folder = MD_TAG_TO_FOLDER.get(parts[0])
+    if folder is None:
+        return True
+    path = dump_root / folder / f"{parts[1]}.xml"
+    if not path.is_file():
+        return False
+    if len(parts) < 4 or parts[2] == "StandardAttribute":
+        return True
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return False
+    if parts[2] == "TabularSection":
+        blocks = re.findall(r"(?s)<TabularSection\b[^>]*>.*?</TabularSection>", text)
+        block = next(
+            (b for b in blocks if re.search(rf"<Name>{re.escape(parts[3])}</Name>", b)),
+            None,
+        )
+        if block is None:
+            return False
+        if len(parts) >= 6 and parts[4] == "Attribute":
+            return bool(re.search(rf"<Name>{re.escape(parts[5])}</Name>", block))
+        return True
+    if parts[2] == "Attribute":
+        return _metadata_declares_field(text, parts[3])
+    return True
+
+
+_RX_DOTTED_MD_REF = re.compile(
+    r"(?:"
+    + "|".join(sorted(MD_TAG_TO_FOLDER, key=len, reverse=True))
+    + r")(?:\.[А-Яа-яЁёA-Za-z0-9_]+)+"
+)
+_RX_CHARACTERISTIC_BLOCK = re.compile(
+    r"[ \t]*<xr:Characteristic>.*?</xr:Characteristic>\s*\r?\n?",
+    re.DOTALL,
+)
+
+
+def _strip_broken_characteristics(dump_root: Path) -> list[str]:
+    """Снимает характеристики, которые ссылаются на отсутствующую табличную часть или объект."""
+    done: list[str] = []
+    for xml_path in dump_root.rglob("*.xml"):
+        if xml_path.name.lower() in {"configuration.xml", "configdumpinfo.xml"}:
+            continue
+        try:
+            raw0 = xml_path.read_bytes()
+        except OSError:
+            continue
+        if b"<xr:Characteristic" not in raw0:
+            continue
+        try:
+            text = raw0.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
+
+        def _repl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            for ref in _RX_DOTTED_MD_REF.findall(block):
+                if not _dotted_metadata_ref_exists(dump_root, ref):
+                    return ""
+            return block
+
+        new_text = _RX_CHARACTERISTIC_BLOCK.sub(_repl, text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
+            done.append(f"характеристики:{xml_path.relative_to(dump_root).as_posix()}")
+    return done
+
+
+_RU_QUERY_TAG = (
+    ("РегистрСведений", "InformationRegister"),
+    ("РегистрНакопления", "AccumulationRegister"),
+    ("РегистрБухгалтерии", "AccountingRegister"),
+    ("РегистрРасчета", "CalculationRegister"),
+    ("ПланВидовХарактеристик", "ChartOfCharacteristicTypes"),
+    ("ПланВидовРасчета", "ChartOfCalculationTypes"),
+    ("ПланСчетов", "ChartOfAccounts"),
+    ("ЖурналДокументов", "DocumentJournal"),
+    ("БизнесПроцесс", "BusinessProcess"),
+    ("Справочник", "Catalog"),
+    ("Документ", "Document"),
+    ("Задача", "Task"),
+)
+
+
+def _first_query_metadata_object(query: str) -> tuple[str, str] | None:
+    for ru, tag in _RU_QUERY_TAG:
+        match = re.search(rf"(?<![\w.]){ru}\.([А-Яа-яЁёA-Za-z0-9_]+)", query)
+        if match and tag in MD_TAG_TO_FOLDER:
+            return tag, match.group(1)
+    return None
+
+
+def _stabilize_query_only_lists(dump_root: Path) -> list[str]:
+    """DynamicList без MainTable: запрос заменяется списком первого объекта из текста запроса."""
+    done: list[str] = []
+    attr_rx = re.compile(
+        r'<Attribute\s+name="([^"]+)"[^>]*>(?:(?!</Attribute>).)*</Attribute>',
+        re.DOTALL,
+    )
+    for form_xml in dump_root.rglob("Form.xml"):
+        try:
+            raw0 = form_xml.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "cfg:DynamicList" not in text or "<MainTable>" in text and "<QueryText>" not in text:
+            continue
+        owners: dict[str, tuple[str, str]] = {}
+
+        def _attr_repl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            if "cfg:DynamicList" not in block or "<MainTable>" in block:
+                return block
+            if "<ManualQuery>true</ManualQuery>" not in block:
+                return block
+            qt = re.search(r"<QueryText>(.*?)</QueryText>", block, re.DOTALL)
+            if not qt:
+                return block
+            pair = _first_query_metadata_object(qt.group(1))
+            if pair is None:
+                return block
+            tag, name = pair
+            folder = MD_TAG_TO_FOLDER.get(tag)
+            if not folder or not (dump_root / folder / f"{name}.xml").is_file():
+                return block
+            owners[match.group(1)] = (tag, name)
+            block = block.replace(
+                "<ManualQuery>true</ManualQuery>",
+                "<ManualQuery>false</ManualQuery>",
+                1,
+            )
+            block = re.sub(r"<QueryText>.*?</QueryText>", "<QueryText/>", block, count=1, flags=re.DOTALL)
+            block = block.replace(
+                "</Settings>",
+                f"<MainTable>{tag}.{name}</MainTable></Settings>",
+                1,
+            )
+            return block
+
+        new_text = attr_rx.sub(_attr_repl, text)
+        if not owners:
+            continue
+        obj_cache: dict[tuple[str, str], str] = {}
+
+        def _owner_text(tag: str, name: str) -> str:
+            key = (tag, name)
+            if key not in obj_cache:
+                folder = MD_TAG_TO_FOLDER[tag]
+                try:
+                    obj_cache[key] = (dump_root / folder / f"{name}.xml").read_text(encoding="utf-8-sig")
+                except OSError:
+                    obj_cache[key] = ""
+            return obj_cache[key]
+
+        def _path_ok(path: str) -> bool:
+            for list_name, (tag, name) in owners.items():
+                prefix = list_name + "."
+                if path.startswith(prefix):
+                    field = path[len(prefix) :].split(".", 1)[0]
+                    return _list_field_available(_owner_text(tag, name), tag, field)
+            return True
+
+        def _ctrl(match: re.Match[str]) -> str:
+            block = match.group(0)
+            dp = _RX_FORM_DATA_PATH.search(block)
+            if dp and not _path_ok(dp.group(1).strip()):
+                return ""
+            return block
+
+        new_text = _RX_FORM_CONTROL_WITH_DATAPATH.sub(_ctrl, new_text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(form_xml, new_text, raw0)
+            done.append(f"списокБезТаблицы:{form_xml.relative_to(dump_root).as_posix()}")
     return done
 
 
@@ -1747,20 +3280,25 @@ def apply_fragment_designer_load_fixes(
                 _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
                 done.append(f"режимЗаписи:InformationRegisters/{xml_path.name}")
 
-    for folder, kind in (
-        ("AccumulationRegisters", "AccumulationRegister"),
-        ("AccountingRegisters", "AccountingRegister"),
-        ("CalculationRegisters", "CalculationRegister"),
-    ):
-        base = dump_root / folder
-        if not base.is_dir() or not recorder_doc:
-            continue
-        for xml_path in base.glob("*.xml"):
-            if (kind, xml_path.stem) in used_registers:
-                continue
-            if _add_register_to_document_records(dump_root, recorder_doc, kind, xml_path.stem):
-                used_registers.add((kind, xml_path.stem))
-                done.append(f"регистратор:{kind}.{xml_path.stem}->{recorder_doc}")
+    missing_recorders = _missing_recorder_registers(dump_root, used_registers)
+    if missing_recorders:
+        if not recorder_doc:
+            recorder_doc = _FRAGMENT_REGISTRAR_DOCUMENT
+            _write_fragment_document(
+                dump_root,
+                recorder_doc,
+                missing_recorders,
+                posting_allow=True,
+            )
+            done.append(f"регистратор:документ {recorder_doc}")
+            for kind, reg_name in missing_recorders:
+                used_registers.add((kind, reg_name))
+                done.append(f"регистратор:{kind}.{reg_name}->{recorder_doc}")
+        else:
+            for kind, reg_name in missing_recorders:
+                if _add_register_to_document_records(dump_root, recorder_doc, kind, reg_name):
+                    used_registers.add((kind, reg_name))
+                    done.append(f"регистратор:{kind}.{reg_name}->{recorder_doc}")
 
     j_dir = dump_root / "DocumentJournals"
     if j_dir.is_dir():
@@ -1816,6 +3354,17 @@ def apply_fragment_designer_load_fixes(
             done.append(f"удалено:BusinessProcesses/{xml_path.name}")
 
     done.extend(_sanitize_unknown_refs_in_dump(dump_root))
+    done.extend(_ensure_scheduled_job_module_methods(dump_root))
+    done.extend(_ensure_referenced_report_common_forms(dump_root))
+    done.extend(_repair_filter_criterion_content(dump_root))
+    done.extend(_synthesize_dynamic_list_object_fields(dump_root))
+    done.extend(_relax_dynamic_list_forms(dump_root))
+    done.extend(_stabilize_query_only_lists(dump_root))
+    done.extend(_strip_nested_document_datapaths(dump_root))
+    done.extend(_strip_deep_reference_datapaths(dump_root))
+    done.extend(_uniquify_http_service_root_urls(dump_root))
+    done.extend(_ensure_ext_dimension_characteristic_plans(dump_root))
+    done.extend(_strip_broken_characteristics(dump_root))
     done.extend(_align_cht_predefined_with_plan_type(dump_root, ref))
     done.extend(_strip_unavailable_ext_dimension_types(dump_root))
     done.extend(_ensure_referenced_command_groups(dump_root, ref))
@@ -1978,6 +3527,13 @@ _QUERY_ALIAS_TO_STANDARD_ATTR: dict[str, str] = {
     "IsFolder": "IsFolder",
     "PredefinedDataName": "PredefinedDataName",
     "Predefined": "Predefined",
+    "Завершен": "Completed",
+    "Стартован": "Started",
+    "ВедущаяЗадача": "HeadTask",
+    "ТипЗначения": "ValueType",
+    "Выполнена": "Executed",
+    "БизнесПроцесс": "BusinessProcess",
+    "ТочкаМаршрута": "RoutePoint",
 }
 
 _STANDARD_ATTRS_BY_MD_TAG: dict[str, frozenset[str]] = {

@@ -524,7 +524,18 @@ function Invoke-NormalizeDumpToLog {
     if ($AsConfigurationExtension) { $splat.AsConfigurationExtension = $true }
     if (-not [string]::IsNullOrWhiteSpace($ReferenceConfigurationRoot)) { $splat.ReferenceConfigurationRoot = $ReferenceConfigurationRoot }
     if (-not [string]::IsNullOrWhiteSpace($MainConfigurationReferenceRoot)) { $splat.MainConfigurationReferenceRoot = $MainConfigurationReferenceRoot }
-    if (-not [string]::IsNullOrWhiteSpace($PythonPath)) { $splat.PythonPath = $PythonPath }
+    $pyForChild = $PythonPath
+    if ((Get-Variable -Name ResolvedPythonPath -Scope Script -ErrorAction SilentlyContinue) -and $script:ResolvedPythonPath) {
+        $pyForChild = $script:ResolvedPythonPath
+    }
+    try {
+        $pyForChild = Resolve-ConfigDumpPythonExe -Preferred $pyForChild
+        $script:ResolvedPythonPath = $pyForChild
+    }
+    catch {
+        if ([string]::IsNullOrWhiteSpace($pyForChild)) { throw }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($pyForChild)) { $splat.PythonPath = $pyForChild }
     if (-not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
         $splat.DumpFormatVersion = $script:ResolvedDumpFormatVersion
     }
@@ -664,34 +675,12 @@ function Invoke-PythonMetadataChecks {
         $script:ResolvedPythonPath = $null
     }
     if (-not $script:ResolvedPythonPath) {
-        $candidates = [System.Collections.Generic.List[string]]::new()
-        if (-not [string]::IsNullOrWhiteSpace($PythonPath)) {
-            $candidates.Add($PythonPath) | Out-Null
+        $preferred = $PythonPath
+        try {
+            $script:ResolvedPythonPath = Resolve-ConfigDumpPythonExe -Preferred $preferred
         }
-        $cmds = @(Get-Command -Name python -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' })
-        foreach ($c in $cmds) {
-            if (-not [string]::IsNullOrWhiteSpace($c.Source)) {
-                $candidates.Add($c.Source) | Out-Null
-            }
-        }
-
-        $uniqueCandidates = @($candidates | Select-Object -Unique)
-        foreach ($cand in $uniqueCandidates) {
-            $testOut = $null
-            $testCode = 0
-            $prev = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $testOut = & $cand --version 2>&1 | ForEach-Object { $_.ToString() }
-                $testCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $prev
-            }
-            if ($testCode -eq 0) {
-                $script:ResolvedPythonPath = $cand
-                break
-            }
+        catch {
+            throw
         }
     }
     if (-not $script:ResolvedPythonPath) {

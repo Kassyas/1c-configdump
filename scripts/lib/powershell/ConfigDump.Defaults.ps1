@@ -320,5 +320,81 @@ function Get-ConfigDumpCompatibilityModeForFormatVersion {
     return (Get-ConfigDumpCompatibilityModeForPlatformRelease -PlatformMinor ([int]$map[$maxFmt]))
 }
 
+# Алиас python.exe из Microsoft Store пишет «Python was not found» и в Windows PowerShell 5.1
+# с $ErrorActionPreference Stop роняет каскад заглушек исключением ScriptHalted.
+function Resolve-ConfigDumpPythonExe {
+    [CmdletBinding()]
+    param(
+        [string] $Preferred = ''
+    )
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $push = {
+        param([string] $Value)
+        if (-not [string]::IsNullOrWhiteSpace($Value)) {
+            $candidates.Add($Value.Trim())
+        }
+    }
+    & $push $Preferred
+    foreach ($name in @($Preferred, 'python', 'python3')) {
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        if ($name -match '[\\/]' -or $name -match '(?i)\.exe$') { continue }
+        foreach ($cmd in @(Get-Command -Name $name -All -ErrorAction SilentlyContinue)) {
+            if ($cmd.CommandType -eq 'Application' -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+                & $push $cmd.Source
+            }
+        }
+    }
+    $pyLauncher = Get-Command -Name 'py' -ErrorAction SilentlyContinue
+    if ($pyLauncher -and $pyLauncher.Source -notmatch '(?i)WindowsApps') {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $exeLine = & $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $exeLine) {
+                $last = @($exeLine) | Select-Object -Last 1
+                & $push ([string]$last)
+            }
+        }
+        catch { }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+    foreach ($wellKnown in @(
+            (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.14-64\python.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe')
+        )) {
+        & $push $wellKnown
+    }
+
+    $seen = @{}
+    foreach ($cand in $candidates) {
+        $key = $cand.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if ($cand -match '(?i)WindowsApps') { continue }
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $ok = $false
+        try {
+            $null = & $cand --version 2>&1
+            $ok = ($LASTEXITCODE -eq 0)
+        }
+        catch {
+            $ok = $false
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($ok) {
+            return (Resolve-Path -LiteralPath $cand).Path
+        }
+    }
+    throw "Не найден рабочий интерпретатор Python (алиас WindowsApps пропущен). Укажите -PythonPath полным путём к python.exe."
+}
+
 # Профили формата 2.13–2.20 (свойства, mobile, Convert/Repair).
 . (Join-Path -Path $PSScriptRoot -ChildPath 'ConfigDump.FormatProfile.ps1')
