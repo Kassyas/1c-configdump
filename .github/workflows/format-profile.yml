@@ -6,6 +6,7 @@ on:
       - "scripts/lib/format-profile.json"
       - "scripts/lib/format-profile-allowlist.json"
       - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
+      - "scripts/lib/powershell/ConfigDump.Defaults.ps1"
       - "scripts/lib/python/configdump/layout.py"
       - "scripts/tools/**"
       - "testdata/golden/**"
@@ -16,6 +17,7 @@ on:
       - "scripts/lib/format-profile.json"
       - "scripts/lib/format-profile-allowlist.json"
       - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
+      - "scripts/lib/powershell/ConfigDump.Defaults.ps1"
       - "scripts/lib/python/configdump/layout.py"
       - "scripts/tools/**"
       - "testdata/golden/**"
@@ -35,6 +37,26 @@ jobs:
 
       - name: Install deps
         run: pip install --upgrade pip -r scripts/tools/requirements-ci.txt
+
+      # Контракт convert: smoke вызывает pwsh. ubuntu-latest (26.04) уже содержит pwsh;
+      # если его нет (ещё 24.04 или свой runner) — ставим пакет. Без pwsh smoke падает.
+      - name: Install PowerShell
+        run: |
+          set -euo pipefail
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+            exit 0
+          fi
+          source /etc/os-release
+          sudo apt-get update
+          sudo apt-get install -y wget apt-transport-https software-properties-common
+          wget -q "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb"
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm -f packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo apt-get install -y powershell
+          command -v pwsh
+          pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
       - name: Extract check + convert smoke
         run: python scripts/tools/ci_format_profile_smoke.py

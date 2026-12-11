@@ -468,6 +468,8 @@ function Get-ConfigDumpFormatConversionPlan {
     return $plan
 }
 
+# Контракт convert/repair один с Python convert_xml_to_format_version.
+# Расхождение PS↔Python ловит scripts/tools/ci_format_profile_smoke.py.
 function Convert-ConfigDumpXmlToFormatVersion {
     [CmdletBinding()]
     param(

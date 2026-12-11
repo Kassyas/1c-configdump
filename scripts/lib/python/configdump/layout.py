@@ -307,6 +307,8 @@ def _xml_already_at_format_plan(xml_text: str, plan: dict) -> bool:
     return True
 
 
+# Контракт convert/repair один с Convert-ConfigDumpXmlToFormatVersion.
+# Расхождение PS↔Python ловит scripts/tools/ci_format_profile_smoke.py.
 def convert_xml_to_format_version(xml_text: str, dump_format_version: str) -> str:
     """Привести XML к профилю формата (штамп, свойства, mobile, CompatibilityMode).
 

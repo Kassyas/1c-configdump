@@ -1,17 +1,65 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CI smoke: extract --check + convert/detect format-profile checks."""
+"""CI smoke: extract --check, convert/detect, and the PS↔Python convert contract.
+
+Поведенческий контракт convert/repair один: PowerShell
+Convert-ConfigDumpXmlToFormatVersion и Python convert_xml_to_format_version.
+Оба гоняются на одних и тех же XML; расхождение валит smoke.
+На ubuntu-latest нужен pwsh (в образе или шагом Install PowerShell
+в .github/workflows/format-profile.yml). Без pwsh/powershell.exe
+проверка не пропускается.
+"""
 from __future__ import annotations
 
+import base64
+import difflib
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 TOOLS = Path(__file__).resolve().parent
 PY_LIB = REPO / "scripts" / "lib" / "python"
+PS_LIB = REPO / "scripts" / "lib" / "powershell"
 GOLDEN = REPO / "testdata" / "golden" / "format"
+DEFAULTS_PS1 = PS_LIB / "ConfigDump.Defaults.ps1"
+FORMAT_PROFILE_PS1 = PS_LIB / "ConfigDump.FormatProfile.ps1"
+
+# stdout: «CASE<TAB>index<TAB>byteLength» + ровно byteLength байт UTF-8.
+# ReadAllText снял бы BOM и разошёлся бы с тем же Unicode-текстом в Python.
+_PS_CONVERT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$utf8 = New-Object System.Text.UTF8Encoding $false
+. '__DEFAULTS__'
+. '__FORMAT_PROFILE__'
+$root = '__ROOT__'
+$stdout = [Console]::OpenStandardOutput()
+$n = __COUNT__
+for ($i = 0; $i -lt $n; $i++) {
+    $xmlPath = Join-Path $root ("in-{0}.xml" -f $i)
+    $verPath = Join-Path $root ("ver-{0}.txt" -f $i)
+    $xml = $utf8.GetString([System.IO.File]::ReadAllBytes($xmlPath))
+    $ver = $utf8.GetString([System.IO.File]::ReadAllBytes($verPath)).Trim()
+    $out = Convert-ConfigDumpXmlToFormatVersion -XmlText $xml -DumpFormatVersion $ver
+    if ($out -is [System.Management.Automation.PSObject]) {
+        $base = $out.PSObject.BaseObject
+        if ($base -is [string]) { $out = $base }
+    }
+    $out = [string]$out
+    $payload = $utf8.GetBytes($out)
+    $header = $utf8.GetBytes(("CASE`t{0}`t{1}`n" -f $i, $payload.Length))
+    $stdout.Write($header, 0, $header.Length)
+    if ($payload.Length -gt 0) {
+        $stdout.Write($payload, 0, $payload.Length)
+    }
+}
+$stdout.Flush()
+"""
 
 
 def _run_extract_check() -> None:
@@ -22,6 +70,334 @@ def _run_extract_check() -> None:
 
 def _ensure_import_path() -> None:
     sys.path.insert(0, str(PY_LIB))
+
+
+def _resolve_powershell() -> str:
+    """pwsh на CI; powershell.exe — запасной вариант на Windows."""
+    for name in ("pwsh", "pwsh.exe", "powershell.exe", "powershell"):
+        found = shutil.which(name)
+        if found:
+            return found
+    windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+    if windir:
+        candidate = (
+            Path(windir) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        )
+        if candidate.is_file():
+            return str(candidate)
+    raise AssertionError(
+        "PS↔Python convert contract requires pwsh or powershell.exe. "
+        "Ubuntu CI (.github/workflows/format-profile.yml, Install PowerShell) "
+        "must provide pwsh before this smoke. The cross-check is not optional."
+    )
+
+
+def _ps_single_quoted(text: str) -> str:
+    return text.replace("'", "''")
+
+
+def _decode_ps_stream(blob: bytes) -> str:
+    if not blob:
+        return ""
+    if blob.startswith(b"\xff\xfe") or (len(blob) > 2 and blob[1] == 0):
+        return blob.decode("utf-16-le", errors="replace")
+    return blob.decode("utf-8", errors="replace")
+
+
+def _parse_powershell_cases(blob: bytes, count: int) -> list[str]:
+    outs: list[str] = []
+    pos = 0
+    for expected in range(count):
+        nl = blob.find(b"\n", pos)
+        if nl < 0:
+            raise AssertionError(
+                "PowerShell convert stdout ended early at case "
+                f"{expected}: {blob[pos : pos + 120]!r}"
+            )
+        header = blob[pos:nl].decode("ascii", errors="replace")
+        parts = header.split("\t")
+        if len(parts) != 3 or parts[0] != "CASE":
+            raise AssertionError(f"bad PowerShell convert header {header!r}")
+        idx = int(parts[1])
+        length = int(parts[2])
+        if idx != expected:
+            raise AssertionError(f"PowerShell convert case order {idx} != {expected}")
+        start = nl + 1
+        chunk = blob[start : start + length]
+        if len(chunk) != length:
+            raise AssertionError(
+                f"PowerShell convert case {expected} truncated: {len(chunk)} != {length}"
+            )
+        outs.append(chunk.decode("utf-8"))
+        pos = start + length
+    if blob[pos:]:
+        raise AssertionError(
+            f"PowerShell convert stdout has trailing bytes: {blob[pos : pos + 80]!r}"
+        )
+    return outs
+
+
+def _powershell_convert_many(cases: list[tuple[str, str]]) -> tuple[str, list[str]]:
+    """Dot-source Defaults+FormatProfile and convert each (version, xml)."""
+    ps_exe = _resolve_powershell()
+    if not DEFAULTS_PS1.is_file() or not FORMAT_PROFILE_PS1.is_file():
+        raise AssertionError(f"missing PowerShell format profile scripts under {PS_LIB}")
+    with tempfile.TemporaryDirectory(prefix="configdump-convert-contract-") as tmp:
+        root = Path(tmp)
+        for i, (version, xml_text) in enumerate(cases):
+            (root / f"in-{i}.xml").write_bytes(xml_text.encode("utf-8"))
+            (root / f"ver-{i}.txt").write_bytes(version.encode("utf-8"))
+        script = (
+            _PS_CONVERT_SCRIPT.replace("__DEFAULTS__", _ps_single_quoted(str(DEFAULTS_PS1)))
+            .replace("__FORMAT_PROFILE__", _ps_single_quoted(str(FORMAT_PROFILE_PS1)))
+            .replace("__ROOT__", _ps_single_quoted(str(root)))
+            .replace("__COUNT__", str(len(cases)))
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded,
+            ],
+            cwd=str(REPO),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    if proc.returncode != 0:
+        err = _decode_ps_stream(proc.stderr).strip()
+        out = _decode_ps_stream(proc.stdout).strip()
+        detail = (err or out or "no output")[:2000]
+        raise AssertionError(
+            f"{ps_exe} Convert-ConfigDumpXmlToFormatVersion failed "
+            f"(exit {proc.returncode}): {detail}"
+        )
+    return ps_exe, _parse_powershell_cases(proc.stdout, len(cases))
+
+
+def _assert_same_convert(label: str, python_out: str, powershell_out: str) -> None:
+    if python_out == powershell_out:
+        return
+    diff = "\n".join(
+        difflib.unified_diff(
+            python_out.splitlines(),
+            powershell_out.splitlines(),
+            fromfile="python convert_xml_to_format_version",
+            tofile="powershell Convert-ConfigDumpXmlToFormatVersion",
+            lineterm="",
+        )
+    )
+    if len(diff) > 4000:
+        diff = diff[:4000] + "\n... truncated"
+    raise AssertionError(f"{label}: PowerShell and Python convert diverged\n{diff}")
+
+
+def _profile_compat_pair(profile: dict, version: str) -> tuple[str, str]:
+    defaults = (profile.get("defaultsByFormat") or {}).get(version) or {}
+    compat = defaults.get("CompatibilityMode")
+    ext = defaults.get("ConfigurationExtensionCompatibilityMode")
+    if not isinstance(compat, str) or not compat:
+        raise AssertionError(f"{version}: defaultsByFormat.CompatibilityMode is missing")
+    if not isinstance(ext, str) or not ext:
+        raise AssertionError(
+            f"{version}: defaultsByFormat.ConfigurationExtensionCompatibilityMode is missing"
+        )
+    return compat, ext
+
+
+def _compat_target_version(profile: dict) -> str:
+    """Версия с разными дефолтами двух полей, иначе 2.17.
+
+    Пока строки в профиле совпадают, кейс both-newer всё равно подставляет
+    каждый ключ в свой элемент. Отдельную политику дополнительно держит
+    Configuration.xml: старый CompatibilityMode сохраняется, более новый
+    ConfigurationExtensionCompatibilityMode опускается до своего ключа.
+    """
+    fallback = "2.17"
+    saw_fallback = False
+    for ver, defaults in (profile.get("defaultsByFormat") or {}).items():
+        if not isinstance(defaults, dict):
+            continue
+        compat = str(defaults.get("CompatibilityMode") or "")
+        ext = str(defaults.get("ConfigurationExtensionCompatibilityMode") or "")
+        if not compat or not ext:
+            continue
+        if compat != ext:
+            return str(ver)
+        if str(ver) == fallback:
+            saw_fallback = True
+    if not saw_fallback:
+        raise AssertionError("format profile has no 2.17 defaults for both CompatibilityMode fields")
+    return fallback
+
+
+def _xml_declaration(xml_text: str) -> str:
+    body = xml_text.lstrip("\ufeff")
+    match = re.match(r"<\?xml\b[^?]*\?>", body)
+    if not match:
+        raise AssertionError("fixture XML must start with an XML declaration")
+    return match.group(0)
+
+
+def _assert_declaration_unchanged(source: str, converted: str) -> None:
+    decl = _xml_declaration(source)
+    body = converted.lstrip("\ufeff")
+    if not body.startswith(decl):
+        raise AssertionError(f"XML declaration must stay {decl!r}")
+    if re.search(r'<\?xml[^?]*version="2\.', body):
+        raise AssertionError("XML declaration version must stay 1.0")
+
+
+def _assert_metadata_version(xml_text: str, version: str) -> None:
+    if not re.search(rf'<MetaDataObject\b[^>]*\bversion="{re.escape(version)}"', xml_text):
+        raise AssertionError(f"MetaDataObject/@version must become {version}")
+
+
+def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
+    from configdump.layout import (  # noqa: WPS433
+        compatibility_modes_for_format,
+        convert_xml_to_format_version,
+    )
+
+    target = _compat_target_version(profile)
+    for ver in ("2.13", "2.17", target):
+        if compatibility_modes_for_format(ver) != _profile_compat_pair(profile, ver):
+            raise AssertionError(
+                f"compatibility_modes_for_format({ver}) must return the two profile keys separately"
+            )
+    compat_217, ext_217 = _profile_compat_pair(profile, "2.17")
+    compat_213, ext_213 = _profile_compat_pair(profile, "2.13")
+    compat_target, ext_target = _profile_compat_pair(profile, target)
+
+    decl_10 = '<?xml version="1.0"?>'
+    use_one = (
+        decl_10 + "\n"
+        '<MetaDataObject version="2.20">\n'
+        "<UseOneCommand>false</UseOneCommand>\n"
+        "</MetaDataObject>\n"
+    )
+    keep_and_cap = (
+        decl_10 + "\n"
+        '<MetaDataObject version="2.20">'
+        "<CompatibilityMode>Version8_3_14</CompatibilityMode>"
+        "<ConfigurationExtensionCompatibilityMode>Version8_3_25</ConfigurationExtensionCompatibilityMode>"
+        "</MetaDataObject>"
+    )
+    both_newer = (
+        decl_10 + "\n"
+        '<MetaDataObject version="2.20">'
+        "<CompatibilityMode>Version8_5_99</CompatibilityMode>"
+        "<ConfigurationExtensionCompatibilityMode>Version8_5_1</ConfigurationExtensionCompatibilityMode>"
+        "</MetaDataObject>"
+    )
+    cfg_path = GOLDEN / "2.20" / "cf-bare-objects" / "Configuration.xml"
+    cfg_220 = cfg_path.read_text(encoding="utf-8")
+    if "<CompatibilityMode>Version8_3_12</CompatibilityMode>" not in cfg_220:
+        raise AssertionError("Configuration.xml fixture must keep CompatibilityMode older than 2.13")
+    if (
+        "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
+        not in cfg_220
+    ):
+        raise AssertionError(
+            "Configuration.xml fixture must keep ConfigurationExtensionCompatibilityMode newer than 2.13"
+        )
+
+    cases: list[tuple[str, str, str]] = [
+        ("identity 2.20", "2.20", sub_220),
+        ("strip UseOneCommand golden to 2.13", "2.13", sub_220),
+        ("strip UseOneCommand <?xml version=\"1.0\"?> to 2.13", "2.13", use_one),
+        ("compat keep older and cap newer to 2.17", "2.17", keep_and_cap),
+        (f"compat both newer than {target} defaults", target, both_newer),
+        ("real Configuration.xml 2.20 to 2.13", "2.13", cfg_220),
+    ]
+    py_outs = [convert_xml_to_format_version(xml, ver) for _, ver, xml in cases]
+    ps_exe, ps_outs = _powershell_convert_many([(ver, xml) for _, ver, xml in cases])
+
+    for (label, _ver, _xml), py_out, ps_out in zip(cases, py_outs, ps_outs):
+        _assert_same_convert(label, py_out, ps_out)
+
+    identity, golden_213, decl_213, capped_217, both_out, cfg_213 = py_outs
+    if identity != sub_220:
+        raise AssertionError("already-correct 2.20 XML must stay equal text")
+    if "UseOneCommand" not in identity:
+        raise AssertionError("identity 2.20 must keep UseOneCommand")
+
+    for label, source, converted in (
+        ("golden subsystem", sub_220, golden_213),
+        ('<?xml version="1.0"?> fixture', use_one, decl_213),
+    ):
+        if "UseOneCommand" in converted:
+            raise AssertionError(f"{label}: UseOneCommand must be stripped for target 2.13")
+        _assert_metadata_version(converted, "2.13")
+        _assert_declaration_unchanged(source, converted)
+    if decl_10 not in decl_213:
+        raise AssertionError('<?xml version="1.0"?> must stay untouched')
+
+    if "<CompatibilityMode>Version8_3_14</CompatibilityMode>" not in capped_217:
+        raise AssertionError("older CompatibilityMode must be kept")
+    if f"<CompatibilityMode>{compat_217}</CompatibilityMode>" in capped_217:
+        raise AssertionError("older CompatibilityMode must not be replaced with the 2.17 default")
+    if (
+        f"<ConfigurationExtensionCompatibilityMode>{ext_217}</ConfigurationExtensionCompatibilityMode>"
+        not in capped_217
+    ):
+        raise AssertionError(
+            "newer ConfigurationExtensionCompatibilityMode must cap to profile "
+            f"defaults[2.17].ConfigurationExtensionCompatibilityMode={ext_217!r}, "
+            f"not CompatibilityMode={compat_217!r}"
+        )
+    _assert_declaration_unchanged(keep_and_cap, capped_217)
+    _assert_metadata_version(capped_217, "2.17")
+
+    if f"<CompatibilityMode>{compat_target}</CompatibilityMode>" not in both_out:
+        raise AssertionError(
+            "CompatibilityMode must cap to its own profile default "
+            f"defaults[{target}].CompatibilityMode={compat_target!r}"
+        )
+    if (
+        f"<ConfigurationExtensionCompatibilityMode>{ext_target}</ConfigurationExtensionCompatibilityMode>"
+        not in both_out
+    ):
+        raise AssertionError(
+            "ConfigurationExtensionCompatibilityMode must cap to its own profile default "
+            f"defaults[{target}].ConfigurationExtensionCompatibilityMode={ext_target!r}"
+        )
+    for source in ("Version8_5_99", "Version8_5_1"):
+        if source not in (compat_target, ext_target) and source in both_out:
+            raise AssertionError(f"newer mode {source} must be replaced from profile defaults")
+    _assert_declaration_unchanged(both_newer, both_out)
+    _assert_metadata_version(both_out, target)
+
+    if "<CompatibilityMode>Version8_3_12</CompatibilityMode>" not in cfg_213:
+        raise AssertionError("older CompatibilityMode in Configuration.xml must be kept")
+    if f"<CompatibilityMode>{compat_213}</CompatibilityMode>" in cfg_213:
+        raise AssertionError(
+            "Configuration.xml CompatibilityMode must not be overwritten with the 2.13 default"
+        )
+    if (
+        f"<ConfigurationExtensionCompatibilityMode>{ext_213}</ConfigurationExtensionCompatibilityMode>"
+        not in cfg_213
+    ):
+        raise AssertionError(
+            "Configuration.xml extension mode must cap to profile "
+            f"defaults[2.13].ConfigurationExtensionCompatibilityMode={ext_213!r}"
+        )
+    if "SpeechToText" in cfg_213:
+        raise AssertionError("SpeechToText must be stripped for target 2.13")
+    _assert_declaration_unchanged(cfg_220, cfg_213)
+    _assert_metadata_version(cfg_213, "2.13")
+
+    relation = "distinct" if compat_target != ext_target else "equal strings, separate keys"
+    print(
+        "smoke PS↔Python convert: OK via "
+        f"{Path(ps_exe).name} ({len(cases)} fixtures, {target} compat defaults: {relation})"
+    )
 
 
 def _smoke_detect_and_convert() -> None:
@@ -84,6 +460,7 @@ def _smoke_detect_and_convert() -> None:
         raise AssertionError("newer extension CompatibilityMode must cap to 2.17 target")
 
     print("smoke convert/detect: OK")
+    _smoke_ps_python_convert_contract(profile, sub_220)
 
 
 def main() -> int:
