@@ -259,6 +259,176 @@ def _assert_metadata_version(xml_text: str, version: str) -> None:
         raise AssertionError(f"MetaDataObject/@version must become {version}")
 
 
+def _assert_strip_rules_scoped(profile: dict) -> None:
+    """propertyMinVersion остаётся картой гейтов; strip идёт только по правилам с родителем."""
+    rules = profile.get("propertyStripRules")
+    if not isinstance(rules, list) or not rules:
+        raise AssertionError("propertyStripRules must be a non-empty list")
+    versions = profile.get("propertyMinVersion")
+    if not isinstance(versions, dict):
+        raise AssertionError("propertyMinVersion must stay a name→version map")
+    by_name: dict[str, list] = {}
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise AssertionError("propertyStripRules entries must be objects")
+        name = rule.get("name")
+        parent = rule.get("parentLocalName")
+        role = rule.get("role")
+        if not isinstance(name, str) or not name:
+            raise AssertionError("strip rule missing name")
+        if not isinstance(parent, str) or not parent:
+            raise AssertionError(f"{name}: strip rule missing parentLocalName")
+        if role not in ("configurationProperty", "objectProperty"):
+            raise AssertionError(f"{name}: unexpected strip role {role!r}")
+        if rule.get("minVersion") != versions.get(name):
+            raise AssertionError(f"{name}: strip minVersion disagrees with propertyMinVersion")
+        if role == "configurationProperty":
+            if parent != "Properties" or rule.get("ownerLocalName") != "Configuration":
+                raise AssertionError(
+                    f"{name}: configurationProperty must be scoped to Configuration/Properties"
+                )
+        elif "ownerLocalName" in rule:
+            raise AssertionError(f"{name}: objectProperty rule must not set ownerLocalName")
+        by_name.setdefault(name, []).append(rule)
+    if set(by_name) != set(versions):
+        missing = sorted(set(versions) - set(by_name))
+        extra = sorted(set(by_name) - set(versions))
+        raise AssertionError(
+            f"strip rules must cover propertyMinVersion exactly; missing={missing} extra={extra}"
+        )
+    for amb in ("Caption", "ShortCaption", "ClientApplicationTheme"):
+        amb_rules = by_name.get(amb) or []
+        if not amb_rules or any(not rule.get("ownerLocalName") for rule in amb_rules):
+            raise AssertionError(f"{amb} must not be stripped without ownerLocalName")
+    trm_parents = {rule["parentLocalName"] for rule in by_name["TypeReductionMode"]}
+    if trm_parents != {"Properties", "StandardAttribute"}:
+        raise AssertionError(
+            f"TypeReductionMode parents must be Properties and StandardAttribute, got {trm_parents}"
+        )
+    use = by_name["UseOneCommand"]
+    if (
+        len(use) != 1
+        or use[0]["role"] != "objectProperty"
+        or use[0]["parentLocalName"] != "Properties"
+    ):
+        raise AssertionError("UseOneCommand must be an object property under Properties")
+    mobile = profile.get("mobileStripRules")
+    if not isinstance(mobile, list):
+        raise AssertionError("mobileStripRules must be a list")
+    mobile_versions = profile.get("mobileFunctionalityMinVersion")
+    if not isinstance(mobile_versions, dict):
+        raise AssertionError("mobileFunctionalityMinVersion must stay a name→version map")
+    mobile_names: list[str] = []
+    for rule in mobile:
+        if not isinstance(rule, dict):
+            raise AssertionError("mobileStripRules entries must be objects")
+        if rule.get("role") != "mobileFunctionality" or rule.get("parentLocalName") != "functionality":
+            raise AssertionError(f"mobile rule must be functionality-scoped: {rule}")
+        if not rule.get("parentLocalName"):
+            raise AssertionError("mobile strip rule missing parentLocalName")
+        if rule.get("minVersion") != mobile_versions.get(rule.get("name")):
+            raise AssertionError("mobile strip minVersion disagrees with mobileFunctionalityMinVersion")
+        mobile_names.append(str(rule.get("name")))
+    if set(mobile_names) != set(mobile_versions):
+        raise AssertionError("mobileStripRules must cover mobileFunctionalityMinVersion exactly")
+
+
+# Целевой формат ниже min-version: снимается только элемент в своём scope.
+_SCOPED_HOMONYM_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.21">
+	<Configuration uuid="11111111-1111-1111-1111-111111111111">
+		<Properties>
+			<Name>Конфигурация</Name>
+			<Caption>CFG_CAPTION</Caption>
+			<ShortCaption>CFG_SHORT</ShortCaption>
+			<ClientApplicationTheme>CFG_THEME</ClientApplicationTheme>
+			<app:functionality>
+				<app:functionality>SpeechToText</app:functionality>
+				<app:use>false</app:use>
+			</app:functionality>
+		</Properties>
+	</Configuration>
+	<Catalog uuid="22222222-2222-2222-2222-222222222222">
+		<Properties>
+			<Name>Товары</Name>
+			<Caption>CATALOG_CAPTION</Caption>
+			<UseOneCommand>false</UseOneCommand>
+			<TypeReductionMode>TransformValues</TypeReductionMode>
+		</Properties>
+		<Button name="Кнопка">
+			<Caption>BTN_CAPTION</Caption>
+			<ShortCaption>BTN_SHORT</ShortCaption>
+			<ClientApplicationTheme>KEEP_THEME</ClientApplicationTheme>
+		</Button>
+	</Catalog>
+	<xr:StandardAttribute name="Posted">
+		<xr:LinkByType/>
+		<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>
+	</xr:StandardAttribute>
+	<Chart>
+		<TypeReductionMode>KEEP_TRM</TypeReductionMode>
+		<UseOneCommand>true</UseOneCommand>
+	</Chart>
+	<Note>
+		<SpeechToText>KEEP_STT</SpeechToText>
+	</Note>
+</MetaDataObject>
+"""
+
+# Уже целевая версия, но в файле есть омонимы Caption/ClientApplicationTheme.
+_HOMONYM_ONLY_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+	<Catalog>
+		<Properties>
+			<Name>Товары</Name>
+		</Properties>
+		<Button name="Кнопка">
+			<Caption>BTN_CAPTION</Caption>
+			<ClientApplicationTheme>KEEP_THEME</ClientApplicationTheme>
+		</Button>
+	</Catalog>
+</MetaDataObject>
+"""
+
+
+def _assert_scoped_homonym_downgrade(converted: str) -> None:
+    for gone in (
+        "CFG_CAPTION",
+        "CFG_SHORT",
+        "CFG_THEME",
+        "<UseOneCommand>false</UseOneCommand>",
+        "<TypeReductionMode>TransformValues</TypeReductionMode>",
+        "xr:TypeReductionMode",
+        "<app:functionality>SpeechToText</app:functionality>",
+    ):
+        if gone in converted:
+            raise AssertionError(f"scoped strip must remove {gone}")
+    for kept in (
+        "CATALOG_CAPTION",
+        "BTN_CAPTION",
+        "BTN_SHORT",
+        "KEEP_THEME",
+        "<TypeReductionMode>KEEP_TRM</TypeReductionMode>",
+        "<UseOneCommand>true</UseOneCommand>",
+        "<SpeechToText>KEEP_STT</SpeechToText>",
+        "<Name>Конфигурация</Name>",
+        "<Name>Товары</Name>",
+    ):
+        if kept not in converted:
+            raise AssertionError(f"homonym or unrelated node must remain: {kept}")
+    if converted.count("<TypeReductionMode>") != 1:
+        raise AssertionError("only the TypeReductionMode homonym outside Properties/StandardAttribute must remain")
+
+
+def _assert_homonym_only_kept(source: str, converted: str, version: str) -> None:
+    if "BTN_CAPTION" not in converted or "KEEP_THEME" not in converted:
+        raise AssertionError("Caption/ClientApplicationTheme homonyms must stay")
+    if "<Caption>" not in converted or "<ClientApplicationTheme>" not in converted:
+        raise AssertionError("homonym elements must stay when the file is converted")
+    _assert_metadata_version(converted, version)
+    _assert_declaration_unchanged(source, converted)
+
+
 def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
     from configdump.layout import (  # noqa: WPS433
         compatibility_modes_for_format,
@@ -279,7 +449,9 @@ def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
     use_one = (
         decl_10 + "\n"
         '<MetaDataObject version="2.20">\n'
+        "<Properties>\n"
         "<UseOneCommand>false</UseOneCommand>\n"
+        "</Properties>\n"
         "</MetaDataObject>\n"
     )
     keep_and_cap = (
@@ -315,6 +487,9 @@ def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
         ("compat keep older and cap newer to 2.17", "2.17", keep_and_cap),
         (f"compat both newer than {target} defaults", target, both_newer),
         ("real Configuration.xml 2.20 to 2.13", "2.13", cfg_220),
+        ("scoped homonym downgrade to 2.13", "2.13", _SCOPED_HOMONYM_XML),
+        ("homonym-only already 2.20", "2.20", _HOMONYM_ONLY_XML),
+        ("homonym-only stamp to 2.13 keeps caption", "2.13", _HOMONYM_ONLY_XML),
     ]
     py_outs = [convert_xml_to_format_version(xml, ver) for _, ver, xml in cases]
     ps_exe, ps_outs = _powershell_convert_many([(ver, xml) for _, ver, xml in cases])
@@ -322,7 +497,8 @@ def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
     for (label, _ver, _xml), py_out, ps_out in zip(cases, py_outs, ps_outs):
         _assert_same_convert(label, py_out, ps_out)
 
-    identity, golden_213, decl_213, capped_217, both_out, cfg_213 = py_outs
+    identity, golden_213, decl_213, capped_217, both_out, cfg_213 = py_outs[:6]
+    by_label = {label: out for (label, _ver, _xml), out in zip(cases, py_outs)}
     if identity != sub_220:
         raise AssertionError("already-correct 2.20 XML must stay equal text")
     if "UseOneCommand" not in identity:
@@ -390,7 +566,22 @@ def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
         )
     if "SpeechToText" in cfg_213:
         raise AssertionError("SpeechToText must be stripped for target 2.13")
+    if "<DatabaseTablespacesUseMode>" in cfg_213:
+        raise AssertionError("DatabaseTablespacesUseMode must be stripped for target 2.13")
+    if "DefaultReportAppearanceTemplate" in cfg_213:
+        raise AssertionError("DefaultReportAppearanceTemplate must be stripped for target 2.13")
     _assert_declaration_unchanged(cfg_220, cfg_213)
+    scoped = by_label["scoped homonym downgrade to 2.13"]
+    _assert_scoped_homonym_downgrade(scoped)
+    _assert_declaration_unchanged(_SCOPED_HOMONYM_XML, scoped)
+    _assert_metadata_version(scoped, "2.13")
+    if by_label["homonym-only already 2.20"] != _HOMONYM_ONLY_XML:
+        raise AssertionError("homonym-only 2.20 XML must stay unchanged")
+    _assert_homonym_only_kept(
+        _HOMONYM_ONLY_XML,
+        by_label["homonym-only stamp to 2.13 keeps caption"],
+        "2.13",
+    )
     _assert_metadata_version(cfg_213, "2.13")
 
     relation = "distinct" if compat_target != ext_target else "equal strings, separate keys"
@@ -412,7 +603,9 @@ def _smoke_detect_and_convert() -> None:
     assert profile["supportedRange"]["min"] == "2.13"
     assert profile["supportedRange"]["max"] == "2.20"
     assert profile["propertyMinVersion"]["UseOneCommand"] == "2.14"
+    assert profile["propertyMinVersion"]["Caption"] == "2.21"
     assert "SpeechToText" in profile["mobileFunctionalityMinVersion"]
+    _assert_strip_rules_scoped(profile)
 
     # Detection must ignore <?xml version="1.0"?>.
     empty_220 = GOLDEN / "2.20" / "cf-empty-infobase"
@@ -434,6 +627,11 @@ def _smoke_detect_and_convert() -> None:
     unchanged = convert_xml_to_format_version(sub_220, "2.20")
     if unchanged is not sub_220:
         raise AssertionError("already-correct 2.20 XML must be returned unchanged (same object)")
+    homonym_same = convert_xml_to_format_version(_HOMONYM_ONLY_XML, "2.20")
+    if homonym_same is not _HOMONYM_ONLY_XML:
+        raise AssertionError(
+            "2.20 file with Caption homonyms outside Configuration must early-exit as the same object"
+        )
     if "UseOneCommand" not in unchanged:
         raise AssertionError("early-exit must keep properties allowed in 2.20")
 

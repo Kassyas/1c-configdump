@@ -17,7 +17,11 @@ ALLOWLIST_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile-allowlist.json"
 OUT_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile.json"
 
 VERSIONS = ("2.13", "2.14", "2.15", "2.16", "2.17", "2.18", "2.19", "2.20")
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
+
+# Неуникальные local-name. Правило без ownerLocalName запрещено (то же множество в layout.py и FormatProfile.ps1).
+_AMBIGUOUS_PROPERTY_NAMES = frozenset({"Caption", "ShortCaption", "ClientApplicationTheme"})
+_CONFIGURATION_SCOPE = ("configurationProperty", "Properties", "Configuration")
 
 # Always-present Configuration property local names (not version gates).
 _CONFIG_BASELINE_SKIP = {
@@ -129,9 +133,21 @@ def _find_props(root: ET.Element) -> ET.Element | None:
     return None
 
 
+def _configuration_properties(root: ET.Element) -> ET.Element | None:
+    """Прямой ребёнок Configuration/Properties. Иначе первый Properties в файле."""
+    for el in root.iter():
+        if _local(el.tag) != "Configuration":
+            continue
+        for child in list(el):
+            if _local(child.tag) == "Properties":
+                return child
+        return None
+    return _find_props(root)
+
+
 def _config_property_names(cfg_xml: Path) -> set[str]:
     tree = ET.parse(cfg_xml)
-    props = _find_props(tree.getroot())
+    props = _configuration_properties(tree.getroot())
     if props is None:
         return set()
     names: set[str] = set()
@@ -142,7 +158,7 @@ def _config_property_names(cfg_xml: Path) -> set[str]:
 
 def _config_defaults(cfg_xml: Path) -> dict[str, str]:
     tree = ET.parse(cfg_xml)
-    props = _find_props(tree.getroot())
+    props = _configuration_properties(tree.getroot())
     out: dict[str, str] = {}
     if props is None:
         return out
@@ -184,26 +200,130 @@ def _mobile_list(cfg_xml: Path) -> list[tuple[str, str]]:
     return items
 
 
-def _scan_tracked_tags(dump_dir: Path) -> set[str]:
-    found: set[str] = set()
+def _scope_tuple(parent: str, ancestors: tuple[str, ...]) -> tuple[str, str, str]:
+    """role, parentLocalName, ownerLocalName. Владелец пустой у свойств объекта."""
+    if parent == "Properties" and "Configuration" in ancestors:
+        return _CONFIGURATION_SCOPE
+    return ("objectProperty", parent, "")
+
+
+def _walk_tracked_scopes(
+    el: ET.Element,
+    ancestors: tuple[str, ...],
+    into: dict[str, set[tuple[str, str, str]]],
+) -> None:
+    local = _local(el.tag)
+    if local in _TRACKED_OBJECT_TAGS and ancestors:
+        into.setdefault(local, set()).add(_scope_tuple(ancestors[-1], ancestors))
+    child_ancestors = ancestors + (local,)
+    for child in list(el):
+        _walk_tracked_scopes(child, child_ancestors, into)
+
+
+def _scan_tracked_scopes(dump_dir: Path) -> dict[str, set[tuple[str, str, str]]]:
+    found: dict[str, set[tuple[str, str, str]]] = {}
     if not dump_dir.is_dir():
         return found
-    # Fast path: regex over file text for tracked names only.
-    patterns = {
-        name: re.compile(rf"<(?:[A-Za-z0-9_]+:)?{re.escape(name)}(?:\s|>|/)")
-        for name in _TRACKED_OBJECT_TAGS
-    }
     for xml_path in dump_dir.rglob("*.xml"):
         try:
-            text = xml_path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for name, rx in patterns.items():
-            if name not in found and rx.search(text):
-                found.add(name)
-        if found == _TRACKED_OBJECT_TAGS:
-            break
+            root = ET.parse(xml_path).getroot()
+        except (ET.ParseError, OSError) as exc:
+            raise SystemExit(f"failed to parse {xml_path}: {exc}") from exc
+        _walk_tracked_scopes(root, (), found)
     return found
+
+
+def _tuples_from_scope_spec(spec: dict, label: str) -> set[tuple[str, str, str]]:
+    if not isinstance(spec, dict):
+        raise SystemExit(f"{label}: scope must be an object")
+    role = spec.get("role")
+    if role not in ("configurationProperty", "objectProperty"):
+        raise SystemExit(f"{label}: role must be configurationProperty or objectProperty")
+    owner = spec.get("ownerLocalName") or ""
+    if not isinstance(owner, str):
+        raise SystemExit(f"{label}: ownerLocalName must be a string")
+    parents: list[str] = []
+    many = spec.get("parentLocalNames")
+    if many is not None:
+        if not isinstance(many, list) or not all(isinstance(p, str) and p for p in many):
+            raise SystemExit(f"{label}: parentLocalNames must be a list of names")
+        parents.extend(many)
+    one = spec.get("parentLocalName")
+    if one is not None:
+        if not isinstance(one, str) or not one:
+            raise SystemExit(f"{label}: parentLocalName must be a non-empty string")
+        parents.append(one)
+    if not parents:
+        raise SystemExit(f"{label}: parentLocalName is required (no global strip)")
+    if role == "configurationProperty" and not owner:
+        raise SystemExit(f"{label}: configurationProperty requires ownerLocalName")
+    return {(role, parent, owner) for parent in parents}
+
+
+def _build_property_strip_rules(
+    property_min: dict[str, str],
+    discovered: dict[str, set[tuple[str, str, str]]],
+    allow: dict,
+) -> list[dict]:
+    explicit: dict[str, set[tuple[str, str, str]]] = {}
+    for name, spec in allow.get("propertyScope", {}).items():
+        explicit[str(name)] = _tuples_from_scope_spec(spec, f"propertyScope.{name}")
+    default_spec = allow.get("manualPropertyScope")
+    default_tuples: set[tuple[str, str, str]] = set()
+    if default_spec is not None:
+        default_tuples = _tuples_from_scope_spec(default_spec, "manualPropertyScope")
+    manual = {str(name) for name in allow.get("manualPropertyMinVersion", {})}
+    rules: list[dict] = []
+    for name in property_min:
+        got = set(discovered.get(name, ()))
+        if name in explicit:
+            got |= explicit[name]
+        if not got and name in manual:
+            got |= set(default_tuples)
+        if not got:
+            raise SystemExit(
+                f"property {name} has no strip scope; refusing a global local-name strip"
+            )
+        for role, parent, owner in got:
+            if not parent:
+                raise SystemExit(f"property {name}: empty parentLocalName")
+            if name in _AMBIGUOUS_PROPERTY_NAMES and not owner:
+                raise SystemExit(
+                    f"{name} is not unique in a dump; strip rule must set ownerLocalName "
+                    "(refusing a flat global strip)"
+                )
+        for role, parent, owner in sorted(got):
+            rule = {
+                "name": name,
+                "minVersion": property_min[name],
+                "role": role,
+                "parentLocalName": parent,
+            }
+            if owner:
+                rule["ownerLocalName"] = owner
+            rules.append(rule)
+    rules.sort(
+        key=lambda r: (
+            _parse_ver(r["minVersion"]),
+            r["name"],
+            r["role"],
+            r["parentLocalName"],
+            r.get("ownerLocalName", ""),
+        )
+    )
+    return rules
+
+
+def _build_mobile_strip_rules(mobile_min: dict[str, str]) -> list[dict]:
+    return [
+        {
+            "name": name,
+            "minVersion": mobile_min[name],
+            "role": "mobileFunctionality",
+            "parentLocalName": "functionality",
+        }
+        for name in mobile_min
+    ]
 
 
 def _platform_minor_by_format() -> dict[str, int]:
@@ -222,6 +342,7 @@ def _platform_minor_by_format() -> dict[str, int]:
 def extract() -> dict:
     allow = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
     property_first: dict[str, str] = {}
+    scopes: dict[str, set[tuple[str, str, str]]] = {}
     mobile_first: dict[str, str] = {}
     mobile_base: list[str] = []
     mobile_use_true: set[str] = set()
@@ -241,8 +362,15 @@ def extract() -> dict:
 
         cfg_names = _config_property_names(empty)
         tracked = set(cfg_names)
+        for name in cfg_names:
+            if name in _CONFIG_BASELINE_SKIP:
+                continue
+            scopes.setdefault(name, set()).add(_CONFIGURATION_SCOPE)
         for sub in ("cf-bare-objects", "cf-object-nodes"):
-            tracked |= _scan_tracked_tags(root / sub)
+            found = _scan_tracked_scopes(root / sub)
+            tracked |= set(found)
+            for name, found_scopes in found.items():
+                scopes.setdefault(name, set()).update(found_scopes)
 
         for name in tracked:
             if name in _CONFIG_BASELINE_SKIP and name not in _TRACKED_OBJECT_TAGS:
@@ -284,6 +412,7 @@ def extract() -> dict:
     for k, v in allow.get("manualPropertyMinVersion", {}).items():
         property_min[k] = v
     property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
+    property_strip_rules = _build_property_strip_rules(property_min, scopes, allow)
 
     mobile_min = {
         k: v
@@ -296,6 +425,7 @@ def extract() -> dict:
         k: v for k, v in mobile_first.items() if k not in base_set
     }
     mobile_min = dict(sorted(mobile_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
+    mobile_strip_rules = _build_mobile_strip_rules(mobile_min)
 
     origin = REPO_ROOT / "testdata" / "golden" / "ORIGIN.md"
     origin_commit = ""
@@ -311,7 +441,9 @@ def extract() -> dict:
         "supportedRange": {"min": "2.13", "max": "2.20"},
         "platformMinorByFormat": _platform_minor_by_format(),
         "propertyMinVersion": property_min,
+        "propertyStripRules": property_strip_rules,
         "mobileFunctionalityMinVersion": mobile_min,
+        "mobileStripRules": mobile_strip_rules,
         "mobileBaseList": mobile_base,
         "mobileUseTrue": sorted(mobile_use_true),
         "defaultsByFormat": defaults_by_format,
@@ -361,9 +493,11 @@ def main() -> int:
     args.output.write_text(text, encoding="utf-8")
     print(f"wrote {args.output}")
     print(
-        "properties={0} mobileGates={1} mobileBase={2}".format(
+        "properties={0} stripRules={1} mobileGates={2} mobileRules={3} mobileBase={4}".format(
             len(profile["propertyMinVersion"]),
+            len(profile["propertyStripRules"]),
             len(profile["mobileFunctionalityMinVersion"]),
+            len(profile["mobileStripRules"]),
             len(profile["mobileBaseList"]),
         )
     )

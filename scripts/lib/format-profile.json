@@ -1,5 +1,5 @@
 {
-  "generatorVersion": 1,
+  "generatorVersion": 2,
   "generatedAt": "2026-12-11",
   "supportedRange": {
     "min": "2.13",
@@ -42,6 +42,184 @@
     "Version85InterfaceMigrationMode": "2.21",
     "DynamicDataRestructuringUseMode": "2.22"
   },
+  "propertyStripRules": [
+    {
+      "name": "UseOneCommand",
+      "minVersion": "2.14",
+      "role": "objectProperty",
+      "parentLocalName": "Properties"
+    },
+    {
+      "name": "DefaultReportAppearanceTemplate",
+      "minVersion": "2.15",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "BinaryDataStorageMode",
+      "minVersion": "2.16",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "DatabaseTablespacesUseMode",
+      "minVersion": "2.16",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AllowedIncomingShareRequestTypes",
+      "minVersion": "2.17",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "TypeReductionMode",
+      "minVersion": "2.18",
+      "role": "objectProperty",
+      "parentLocalName": "Properties"
+    },
+    {
+      "name": "TypeReductionMode",
+      "minVersion": "2.18",
+      "role": "objectProperty",
+      "parentLocalName": "StandardAttribute"
+    },
+    {
+      "name": "AdditionalIndexes",
+      "minVersion": "2.19",
+      "role": "objectProperty",
+      "parentLocalName": "Properties"
+    },
+    {
+      "name": "BinaryDataBlockStorageUseMode",
+      "minVersion": "2.19",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "BinaryDataStorageLocationUse",
+      "minVersion": "2.19",
+      "role": "objectProperty",
+      "parentLocalName": "Properties"
+    },
+    {
+      "name": "LineNumberLength",
+      "minVersion": "2.20",
+      "role": "objectProperty",
+      "parentLocalName": "Properties"
+    },
+    {
+      "name": "AuxiliaryCollaborationSystemUsersChoiceForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryDataHistoryChangeHistoryForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryDataHistoryVersionDataForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryDataHistoryVersionDifferencesForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryDynamicListSettingsForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryReportForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryReportSettingsForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "AuxiliaryReportVariantForm",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "Caption",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "ClientApplicationTheme",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "ClientApplicationWindowsOpenVariant",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "MainClientApplicationWindowInterfaceVariant",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "ShortCaption",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "Version85InterfaceMigrationMode",
+      "minVersion": "2.21",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    },
+    {
+      "name": "DynamicDataRestructuringUseMode",
+      "minVersion": "2.22",
+      "role": "configurationProperty",
+      "parentLocalName": "Properties",
+      "ownerLocalName": "Configuration"
+    }
+  ],
   "mobileFunctionalityMinVersion": {
     "Videoconferences": "2.15",
     "DocumentScanning": "2.16",
@@ -52,6 +230,56 @@
     "SpeechToText": "2.17",
     "TextToSpeech": "2.18"
   },
+  "mobileStripRules": [
+    {
+      "name": "Videoconferences",
+      "minVersion": "2.15",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "DocumentScanning",
+      "minVersion": "2.16",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "NFC",
+      "minVersion": "2.16",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "AllIncomingShareRequestsTypesProcessing",
+      "minVersion": "2.17",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "Geofences",
+      "minVersion": "2.17",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "IncomingShareRequests",
+      "minVersion": "2.17",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "SpeechToText",
+      "minVersion": "2.17",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    },
+    {
+      "name": "TextToSpeech",
+      "minVersion": "2.18",
+      "role": "mobileFunctionality",
+      "parentLocalName": "functionality"
+    }
+  ],
   "mobileBaseList": [
     "Biometrics",
     "Location",

@@ -20,6 +20,25 @@
     "Version85InterfaceMigrationMode": "2.21",
     "DynamicDataRestructuringUseMode": "2.22"
   },
+  "manualPropertyScope": {
+    "role": "configurationProperty",
+    "parentLocalName": "Properties",
+    "ownerLocalName": "Configuration"
+  },
+  "propertyScope": {
+    "AdditionalIndexes": {
+      "role": "objectProperty",
+      "parentLocalNames": ["Properties"]
+    },
+    "BinaryDataStorageLocationUse": {
+      "role": "objectProperty",
+      "parentLocalNames": ["Properties"]
+    },
+    "TypeReductionMode": {
+      "role": "objectProperty",
+      "parentLocalNames": ["Properties", "StandardAttribute"]
+    }
+  },
   "documentSubsets": [
     "cf-empty-infobase",
     "cf-bare-objects",

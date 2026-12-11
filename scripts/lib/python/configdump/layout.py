@@ -19,8 +19,12 @@ FORMAT_PROFILE_PATH = LIB_DIR / "format-profile.json"
 DEFAULT_MAIN_CONFIG_ROOT = "Конфигурация"
 DEFAULT_EXTENSION_ROOT = "Расширение"
 
-_ELEMENT_RE_TMPL = (
-    r"(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?{name}(?:\s[^>]*)?(?:/>|>.*?</(?:[A-Za-z0-9_]+:)?{name}>)"
+# Неуникальные local-name: без ownerLocalName не вырезаем (то же множество в extract и FormatProfile.ps1).
+_AMBIGUOUS_STRIP_NAMES = frozenset({"Caption", "ShortCaption", "ClientApplicationTheme"})
+# Контракт с PowerShell: тот же разбор тегов, что Get-ConfigDumpXmlTagRegex.
+_TAG_RE = re.compile(
+    "<(?P<slash>/)?(?P<name>(?:[A-Za-z0-9_]+:)?[A-Za-z_][A-Za-z0-9_]*)"
+    "(?P<rest>(?:\"[^\"]*\"|'[^']*'|[^\"'/>])*)(?P<self>/)?>"
 )
 _MOBILE_BLOCK_RE_TMPL = (
     r"(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?functionality>\s*"
@@ -256,35 +260,239 @@ def _cap_compat_element(
     return pattern.sub(_repl, text)
 
 
+def _is_xml_name_continue(ch: str) -> bool:
+    code = ord(ch)
+    if code >= 128:
+        return False
+    return ch.isalnum() or ch == "_"
+
+
+def _open_tag_present(xml_text: str, local: str) -> bool:
+    """Есть открывающий тег с этим local-name (`<Name` или `:Name`), не префикс более длинного имени."""
+    if not local or local not in xml_text:
+        return False
+    n = len(xml_text)
+    for prefix in ("<", ":"):
+        needle = prefix + local
+        start = 0
+        ln = len(needle)
+        while True:
+            i = xml_text.find(needle, start)
+            if i < 0:
+                break
+            end = i + ln
+            if end >= n or not _is_xml_name_continue(xml_text[end]):
+                return True
+            start = i + 1
+    return False
+
+
+def _markup_skip_end(text: str, lt: int) -> int | None:
+    if text.startswith("<!--", lt):
+        end = text.find("-->", lt + 4)
+        return len(text) if end < 0 else end + 3
+    if text.startswith("<![CDATA[", lt):
+        end = text.find("]]>", lt + 9)
+        return len(text) if end < 0 else end + 3
+    if text.startswith("<?", lt):
+        end = text.find("?>", lt + 2)
+        return len(text) if end < 0 else end + 2
+    if text.startswith("<!", lt):
+        end = text.find(">", lt + 2)
+        return len(text) if end < 0 else end + 1
+    return None
+
+
+def _expand_element_start(text: str, start: int) -> int:
+    """Захватить предшествующие \\r?\\n?[ \\t]* — как прежний поэлементный regex."""
+    i = start
+    while i > 0 and text[i - 1] in " \t":
+        i -= 1
+    if i > 0 and text[i - 1] == "\n":
+        i -= 1
+        if i > 0 and text[i - 1] == "\r":
+            i -= 1
+    elif i > 0 and text[i - 1] == "\r":
+        i -= 1
+    return i
+
+
+def _apply_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if end < start:
+            continue
+        if start < 0:
+            start = 0
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        if end > cursor:
+            cursor = end
+    parts.append(text[cursor:])
+    new = "".join(parts)
+    return text if new == text else new
+
+
+def _rule_matches(
+    local: str,
+    stack: list[tuple[str, int, bool]],
+    by_name: dict[str, list[tuple[str, str]]],
+) -> bool:
+    opts = by_name.get(local)
+    if not opts or not stack:
+        return False
+    parent = stack[-1][0]
+    ancestors: set[str] | None = None
+    for parent_name, owner in opts:
+        if not parent_name or parent_name != parent:
+            continue
+        if not owner:
+            return True
+        if ancestors is None:
+            ancestors = {frame[0] for frame in stack}
+        if owner in ancestors:
+            return True
+    return False
+
+
+def _remove_scoped_property_elements(
+    xml_text: str, rules: tuple[tuple[str, str, str, str], ...]
+) -> str:
+    """Снять элементы, чей родитель (и владелец, если задан) совпадает с правилом.
+
+    Пустой parent и неоднозначное имя без owner не снимаются по всему файлу.
+    """
+    if not xml_text or not rules:
+        return xml_text
+    by_name: dict[str, list[tuple[str, str]]] = {}
+    for name, parent, owner, _role in rules:
+        if not name or not parent:
+            continue
+        if name in _AMBIGUOUS_STRIP_NAMES and not owner:
+            continue
+        by_name.setdefault(name, []).append((parent, owner))
+    if not by_name or not any(name in xml_text for name in by_name):
+        return xml_text
+
+    stack: list[tuple[str, int, bool]] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(xml_text)
+    while i < n:
+        lt = xml_text.find("<", i)
+        if lt < 0:
+            break
+        skipped = _markup_skip_end(xml_text, lt)
+        if skipped is not None:
+            i = skipped
+            continue
+        match = _TAG_RE.match(xml_text, lt)
+        if match is None:
+            i = lt + 1
+            continue
+        raw = match.group("name")
+        colon = raw.rfind(":")
+        local = raw[colon + 1 :] if colon >= 0 else raw
+        is_close = bool(match.group("slash"))
+        is_self = bool(match.group("self"))
+        if is_close:
+            if stack and stack[-1][0] == local:
+                _open_local, start, remove = stack.pop()
+                if remove:
+                    spans.append((_expand_element_start(xml_text, start), match.end()))
+            i = match.end()
+            continue
+        remove = _rule_matches(local, stack, by_name)
+        if is_self:
+            if remove:
+                spans.append((_expand_element_start(xml_text, match.start()), match.end()))
+        else:
+            stack.append((local, match.start(), remove))
+        i = match.end()
+    return _apply_spans(xml_text, spans)
+
+
+def _require_rule_list(key: str) -> list:
+    rules = _profile().get(key)
+    if not isinstance(rules, list):
+        raise ValueError(
+            f"format-profile.json has no {key} array "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    return rules
+
+
+def _property_rule_might_apply(xml_text: str, rule: tuple[str, str, str, str]) -> bool:
+    """Грубая проверка: имя, родитель и владелец встречаются как теги. Ложных пропусков нет."""
+    name, parent, owner, _role = rule
+    if not name or not parent or name not in xml_text:
+        return False
+    if name in _AMBIGUOUS_STRIP_NAMES and not owner:
+        return False
+    if not _open_tag_present(xml_text, parent):
+        return False
+    if owner and not _open_tag_present(xml_text, owner):
+        return False
+    return True
+
+
+def _mobile_rule_might_apply(xml_text: str, name: str, parent: str) -> bool:
+    if not name or name not in xml_text:
+        return False
+    return _open_tag_present(xml_text, parent or "functionality")
+
+
 @lru_cache(maxsize=32)
 def _conversion_plan(ver: str) -> dict:
-    """Один план на версию: имена к вырезанию, оба CompatibilityMode, скомпилированные regex."""
-    strip_names: list[str] = []
-    prop_strips: list[tuple[str, re.Pattern[str]]] = []
-    for prop, minimum in FORMAT_PROPERTY_MIN_VERSION.items():
+    """Один план на версию: scoped-правила strip, оба CompatibilityMode, regex mobile-блока."""
+    prop_rules: list[tuple[str, str, str, str]] = []
+    for raw in _require_rule_list("propertyStripRules"):
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "")
+        minimum = str(raw.get("minVersion") or "")
+        parent = str(raw.get("parentLocalName") or "")
+        owner = str(raw.get("ownerLocalName") or "")
+        role = str(raw.get("role") or "")
+        if not name or not minimum or not parent:
+            continue
+        if name in _AMBIGUOUS_STRIP_NAMES and not owner:
+            continue
         if format_version_at_least(ver, minimum):
             continue
-        strip_names.append(prop)
-        prop_strips.append(
-            (prop, re.compile(_ELEMENT_RE_TMPL.format(name=re.escape(prop))))
-        )
-    mobile_strips: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
-    for name, minimum in FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION.items():
+        prop_rules.append((name, parent, owner, role))
+    mobile_strips: list[tuple[str, str, re.Pattern[str]]] = []
+    for raw in _require_rule_list("mobileStripRules"):
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "")
+        minimum = str(raw.get("minVersion") or "")
+        parent = str(raw.get("parentLocalName") or "") or "functionality"
+        if not name or not minimum:
+            continue
         if format_version_at_least(ver, minimum):
             continue
-        strip_names.append(name)
         mobile_strips.append(
             (
                 name,
+                parent,
                 re.compile(_MOBILE_BLOCK_RE_TMPL.format(name=re.escape(name))),
-                re.compile(_ELEMENT_RE_TMPL.format(name=re.escape(name))),
             )
         )
     compat, ext = compatibility_modes_for_format(ver)
     return {
         "ver": ver,
-        "strip_names": tuple(strip_names),
-        "prop_strips": tuple(prop_strips),
+        "prop_rules": tuple(prop_rules),
         "mobile_strips": tuple(mobile_strips),
         "compat_mode": compat,
         "ext_mode": ext,
@@ -300,8 +508,12 @@ def _conversion_plan(ver: str) -> dict:
 def _xml_already_at_format_plan(xml_text: str, plan: dict) -> bool:
     if not _stamps_already_target(xml_text, plan["ver"]):
         return False
-    if any(name in xml_text for name in plan["strip_names"]):
-        return False
+    for rule in plan["prop_rules"]:
+        if _property_rule_might_apply(xml_text, rule):
+            return False
+    for name, parent, _rx in plan["mobile_strips"]:
+        if _mobile_rule_might_apply(xml_text, name, parent):
+            return False
     if _compat_needs_lowering(xml_text, plan):
         return False
     return True
@@ -313,21 +525,16 @@ def convert_xml_to_format_version(xml_text: str, dump_format_version: str) -> st
     """Привести XML к профилю формата (штамп, свойства, mobile, CompatibilityMode).
 
     Уже целевой текст возвращается тем же объектом, без прогона regex.
+    Свойства снимаются только в scope правила (родитель и, для конфигурации, владелец).
     """
     plan = _conversion_plan(dump_format_version.strip())
     if _xml_already_at_format_plan(xml_text, plan):
         return xml_text
-    text = xml_text
-    for name, rx in plan["prop_strips"]:
-        if name not in text:
-            continue
-        text = rx.sub("", text)
-    for name, block_rx, elem_rx in plan["mobile_strips"]:
+    text = _remove_scoped_property_elements(xml_text, plan["prop_rules"])
+    for name, _parent, block_rx in plan["mobile_strips"]:
         if name not in text:
             continue
         text = block_rx.sub("", text)
-        if name in text:
-            text = elem_rx.sub("", text)
     if "<ConfigurationExtensionCompatibilityMode>" in text:
         text = _cap_compat_element(text, plan["ext_re"], plan["ext_mode"], plan["ext_rank"])
     if "<CompatibilityMode>" in text:

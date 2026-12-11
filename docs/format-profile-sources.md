@@ -11,6 +11,20 @@
 
 При конфликте **побеждает golden**; исключение фиксируется в allowlist (пример: `SpeechToText`).
 
+## Область strip
+
+`propertyMinVersion` и `mobileFunctionalityMinVersion` — карты «имя → минимальная версия» для гейтов генерации. Понижение формата читает `propertyStripRules` и `mobileStripRules`: у правила есть `role` и `parentLocalName`. Свойство конфигурации дополнительно имеет `ownerLocalName` = `Configuration`.
+
+| Роль | Что снимается |
+|---|---|
+| `configurationProperty` | прямой ребёнок `Properties` внутри `Configuration` |
+| `objectProperty` | прямой ребёнок указанного родителя (`Properties`, `StandardAttribute`, …) |
+| `mobileFunctionality` | блок `functionality` / `use`, не одноимённый элемент в другом месте |
+
+`Caption`, `ShortCaption` и `ClientApplicationTheme` не попадают в глобальный список: без `ownerLocalName` extract их не выпускает. Одноимённый элемент под другим родителем остаётся, штамп `version` обновляется как раньше.
+
+Ручные свойства allowlist по умолчанию берут `manualPropertyScope` (свойство конфигурации). Другой родитель задаётся в `propertyScope` (`TypeReductionMode` ещё и под `StandardAttribute`; `AdditionalIndexes` и `BinaryDataStorageLocationUse` — свойства объекта).
+
 ## Обновление профиля
 
 1. Обновить XML в `testdata/golden` (см. `testdata/golden/ORIGIN.md`) и/или allowlist.
