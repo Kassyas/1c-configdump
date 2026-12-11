@@ -55,6 +55,12 @@ def _smoke_detect_and_convert() -> None:
     if "UseOneCommand" not in sub_220:
         raise AssertionError("expected UseOneCommand in 2.20 subsystem golden")
 
+    unchanged = convert_xml_to_format_version(sub_220, "2.20")
+    if unchanged is not sub_220:
+        raise AssertionError("already-correct 2.20 XML must be returned unchanged (same object)")
+    if "UseOneCommand" not in unchanged:
+        raise AssertionError("early-exit must keep properties allowed in 2.20")
+
     converted = convert_xml_to_format_version(sub_220, "2.13")
     if "UseOneCommand" in converted:
         raise AssertionError("UseOneCommand must be stripped for target 2.13")

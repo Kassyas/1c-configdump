@@ -148,6 +148,11 @@
     Normalize-ConfigurationDump -EnsureDependencyStubs и strict-проверка (не применяется к частичной
     загрузке и к -ArchivePath).
 
+.PARAMETER SkipFormatRepair
+    Не приводить XML выгрузки к целевому формату (штамп version, свойства, mobile, CompatibilityMode)
+    перед /LoadConfigFromFiles. По умолчанию repair выполняется. При частичной загрузке (-Files / -ListFile)
+    без этого ключа обрабатываются только перечисленные XML, а не весь каталог.
+
 .PARAMETER NoAutoDependencyStubs
     Не вызывать автоматически Normalize-ConfigurationDump.ps1 -EnsureDependencyStubs при обнаружении
     пропусков; только strict-проверка (как раньше без автозаглушек). Имеет смысл только без
@@ -286,6 +291,8 @@ param(
     [switch] $ValidateMetadataRefs,
 
     [switch] $SkipDependencyChecks,
+
+    [switch] $SkipFormatRepair,
 
     [switch] $NoAutoDependencyStubs,
 

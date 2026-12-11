@@ -138,6 +138,11 @@ $script:ScriptsRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRo
     Normalize-ConfigurationDump -EnsureDependencyStubs и strict-проверка (не применяется к частичной
     загрузке и к -ArchivePath).
 
+.PARAMETER SkipFormatRepair
+    Не приводить XML выгрузки к целевому формату (штамп version, свойства, mobile, CompatibilityMode)
+    перед /LoadConfigFromFiles. По умолчанию repair выполняется. При частичной загрузке (-Files / -ListFile)
+    без этого ключа обрабатываются только перечисленные XML, а не весь каталог.
+
 .PARAMETER NoAutoDependencyStubs
     Не вызывать автоматически Normalize-ConfigurationDump.ps1 -EnsureDependencyStubs при обнаружении
     пропусков; только strict-проверка (как раньше без автозаглушек). Имеет смысл только без
@@ -271,6 +276,8 @@ param(
     [switch] $ValidateMetadataRefs,
 
     [switch] $SkipDependencyChecks,
+
+    [switch] $SkipFormatRepair,
 
     [switch] $NoAutoDependencyStubs,
 
@@ -1614,11 +1621,20 @@ if ($Visible) {
 }
 
 # Привести выгрузку к профилю целевого формата (штамп, свойства, mobile, CompatibilityMode).
-if ($hasDir -and -not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+# Частичная загрузка (-Files / -ListFile): только этот список, без обхода всего SourceDir.
+if ($hasDir -and $SkipFormatRepair) {
+    Write-LogHost 'Приведение формата XML пропущено (-SkipFormatRepair).' -ForegroundColor DarkGray
+}
+elseif ($hasDir -and -not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
     $swFmt = [System.Diagnostics.Stopwatch]::StartNew()
-    $nMain = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $SourceDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion
+    if ($partial) {
+        $nMain = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $SourceDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion -Partial -Files $Files -ListFile $ListFile
+    }
+    else {
+        $nMain = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $SourceDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion
+    }
     $nExt = 0
-    if ($autoExtensionDirFull) {
+    if ($autoExtensionDirFull -and -not $partial) {
         $nExt = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $autoExtensionDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion
     }
     $swFmt.Stop()

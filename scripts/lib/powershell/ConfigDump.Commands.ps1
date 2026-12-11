@@ -76,6 +76,7 @@ function Get-ConfigDumpLoadParameterSet {
         $list.Add((New-ConfigDumpUiParam -Name 'ReferenceConfigurationRoot' -Kind 'pathDir' -Title 'Эталон полной выгрузки' -Description 'Для заглушек Document/Catalog (табличные части, реквизиты). Пусто — каталог репозитория.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'MainConfigurationReferenceRoot' -Kind 'pathDir' -Title 'Эталон основной КФ' -Description 'Для расширения: объединение ChildObjects и второй эталон. Пусто — соседний MainConfigRootName.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'SkipDependencyChecks' -Kind 'switch' -Title 'Без проверки зависимостей' -Description 'Не выполнять Python check-dependencies и автозаглушки перед конфигуратором.')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'SkipFormatRepair' -Kind 'switch' -Title 'Не приводить формат XML' -Description 'Не выполнять repair формата (штамп version, свойства, mobile, CompatibilityMode) перед загрузкой. При частичной загрузке без этого ключа чинятся только -Files / -ListFile.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'NoAutoDependencyStubs' -Kind 'switch' -Title 'Без автозаглушек' -Description 'Только строгая проверка зависимостей, без Normalize -EnsureDependencyStubs при пропусках.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'ValidateMetadataRefs' -Kind 'switch' -Title 'ValidateMetadataRefs (устарело)' -Description 'Сохранён для совместимости командной строки, на поведение не влияет.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'EnsureDependenciesIfMissing' -Kind 'switch' -Title 'EnsureDependenciesIfMissing (устарело)' -Description 'Сохранён для совместимости, на поведение не влияет (заглушки и так по умолчанию).')) | Out-Null
@@ -121,7 +122,7 @@ function Get-ConfigDumpCommandCatalog {
     $loadSwitches = @(
         'AllExtensions', 'UpdateConfigDumpInfo', 'NoCheck', 'KeepParentConfigurations', 'KeepConfigDumpInfo',
         'Visible', 'NormalizeFirst', 'EnsureDependencyStubs', 'UpdateDatabaseCfg', 'ValidateMetadataRefs',
-        'SkipDependencyChecks', 'NoAutoDependencyStubs', 'EnsureDependenciesIfMissing', 'DumpCfgUniqueName',
+        'SkipDependencyChecks', 'SkipFormatRepair', 'NoAutoDependencyStubs', 'EnsureDependenciesIfMissing', 'DumpCfgUniqueName',
         'NoSessionLog', 'NoAutoExtension'
     )
     $normSwitches = @(

@@ -80,6 +80,10 @@ def _refresh_public_constants() -> None:
     DEFAULT_DUMP_FORMAT_VERSION = SUPPORTED_DUMP_FORMAT_MAX
     FORMAT_PROPERTY_MIN_VERSION = dict(p["propertyMinVersion"])
     FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION = dict(p["mobileFunctionalityMinVersion"])
+    plan_fn = globals().get("_conversion_plan")
+    cache_clear = getattr(plan_fn, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
 
 
 try:
@@ -111,16 +115,26 @@ def format_allows_mobile_functionality(
     return format_version_at_least(dump_format_version, minimum)
 
 
-def compatibility_mode_for_format(dump_format_version: str) -> str:
+def compatibility_modes_for_format(dump_format_version: str) -> tuple[str, str]:
+    """Пара (CompatibilityMode, ConfigurationExtensionCompatibilityMode), как в PS-профиле."""
     fmt = dump_format_version.strip()
     p = _profile()
-    defaults = p.get("defaultsByFormat", {}).get(fmt)
-    if defaults and defaults.get("CompatibilityMode"):
-        return str(defaults["CompatibilityMode"])
-    if format_version_at_least(fmt, "2.21"):
-        return "Version8_5_1"
-    minor = p.get("platformMinorByFormat", {}).get(fmt, 27)
-    return f"Version8_3_{minor}"
+    defaults = (p.get("defaultsByFormat") or {}).get(fmt) or {}
+    compat = str(defaults.get("CompatibilityMode") or "")
+    ext = str(defaults.get("ConfigurationExtensionCompatibilityMode") or "")
+    if not compat:
+        if format_version_at_least(fmt, "2.21"):
+            compat = "Version8_5_1"
+        else:
+            minor = (p.get("platformMinorByFormat") or {}).get(fmt, 27)
+            compat = f"Version8_3_{minor}"
+    if not ext:
+        ext = compat
+    return compat, ext
+
+
+def compatibility_mode_for_format(dump_format_version: str) -> str:
+    return compatibility_modes_for_format(dump_format_version)[0]
 
 
 def _compatibility_mode_rank(mode: str) -> int:
@@ -178,39 +192,144 @@ def standard_attribute_type_reduction_line(dump_format_version: str) -> str:
     return ""
 
 
-def _update_compat_element_if_newer(text: str, element_name: str, target_mode: str) -> str:
-    target_rank = _compatibility_mode_rank(target_mode)
-    pattern = re.compile(
-        rf"(?s)(<{re.escape(element_name)}>)([^<]*)(</{re.escape(element_name)}>)"
-    )
+def _is_format_version_token(val: str) -> bool:
+    parts = val.split(".")
+    if not 2 <= len(parts) <= 3:
+        return False
+    return all(part.isascii() and part.isdigit() for part in parts)
 
-    def _repl(m: re.Match[str]) -> str:
-        cur = m.group(2).strip()
-        cur_rank = _compatibility_mode_rank(cur)
-        if cur_rank > target_rank >= 0:
-            return f"{m.group(1)}{target_mode}{m.group(3)}"
-        return m.group(0)
+
+def _stamps_already_target(xml_text: str, target: str) -> bool:
+    """Есть штамп version= кроме <?xml …>, и каждый такой токен уже равен цели."""
+    needle = 'version="'
+    decl = "<?xml "
+    idx = 0
+    found = False
+    while True:
+        i = xml_text.find(needle, idx)
+        if i < 0:
+            break
+        is_decl = i >= len(decl) and xml_text[i - len(decl) : i] == decl
+        end = xml_text.find('"', i + len(needle))
+        if end < 0:
+            return False
+        val = xml_text[i + len(needle) : end]
+        idx = end + 1
+        if is_decl:
+            continue
+        if not _is_format_version_token(val):
+            continue
+        if val != target:
+            return False
+        found = True
+    return found
+
+
+def _compat_needs_lowering(xml_text: str, plan: dict) -> bool:
+    ext_rank = plan["ext_rank"]
+    if "<ConfigurationExtensionCompatibilityMode>" in xml_text and ext_rank >= 0:
+        for match in plan["ext_re"].finditer(xml_text):
+            cur = _compatibility_mode_rank(match.group(2).strip())
+            if cur > ext_rank:
+                return True
+    compat_rank = plan["compat_rank"]
+    if "<CompatibilityMode>" in xml_text and compat_rank >= 0:
+        for match in plan["compat_re"].finditer(xml_text):
+            cur = _compatibility_mode_rank(match.group(2).strip())
+            if cur > compat_rank:
+                return True
+    return False
+
+
+def _cap_compat_element(
+    text: str, pattern: re.Pattern[str], target_mode: str, target_rank: int
+) -> str:
+    if target_rank < 0:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        cur_rank = _compatibility_mode_rank(match.group(2).strip())
+        if cur_rank > target_rank:
+            return f"{match.group(1)}{target_mode}{match.group(3)}"
+        return match.group(0)
 
     return pattern.sub(_repl, text)
 
 
-def convert_xml_to_format_version(xml_text: str, dump_format_version: str) -> str:
-    """Привести XML к профилю формата (штамп, свойства, mobile, CompatibilityMode)."""
-    ver = dump_format_version.strip()
-    text = xml_text
+@lru_cache(maxsize=32)
+def _conversion_plan(ver: str) -> dict:
+    """Один план на версию: имена к вырезанию, оба CompatibilityMode, скомпилированные regex."""
+    strip_names: list[str] = []
+    prop_strips: list[tuple[str, re.Pattern[str]]] = []
     for prop, minimum in FORMAT_PROPERTY_MIN_VERSION.items():
         if format_version_at_least(ver, minimum):
             continue
-        text = re.sub(_ELEMENT_RE_TMPL.format(name=re.escape(prop)), "", text)
+        strip_names.append(prop)
+        prop_strips.append(
+            (prop, re.compile(_ELEMENT_RE_TMPL.format(name=re.escape(prop))))
+        )
+    mobile_strips: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
     for name, minimum in FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION.items():
         if format_version_at_least(ver, minimum):
             continue
-        text = re.sub(_MOBILE_BLOCK_RE_TMPL.format(name=re.escape(name)), "", text)
-        text = re.sub(_ELEMENT_RE_TMPL.format(name=re.escape(name)), "", text)
-    compat = compatibility_mode_for_format(ver)
-    text = _update_compat_element_if_newer(
-        text, "ConfigurationExtensionCompatibilityMode", compat
-    )
-    text = _update_compat_element_if_newer(text, "CompatibilityMode", compat)
-    text = _XML_ATTR_VERSION_RE.sub(rf"\g<1>{ver}\g<3>", text)
+        strip_names.append(name)
+        mobile_strips.append(
+            (
+                name,
+                re.compile(_MOBILE_BLOCK_RE_TMPL.format(name=re.escape(name))),
+                re.compile(_ELEMENT_RE_TMPL.format(name=re.escape(name))),
+            )
+        )
+    compat, ext = compatibility_modes_for_format(ver)
+    return {
+        "ver": ver,
+        "strip_names": tuple(strip_names),
+        "prop_strips": tuple(prop_strips),
+        "mobile_strips": tuple(mobile_strips),
+        "compat_mode": compat,
+        "ext_mode": ext,
+        "compat_rank": _compatibility_mode_rank(compat),
+        "ext_rank": _compatibility_mode_rank(ext),
+        "ext_re": re.compile(
+            r"(?s)(<ConfigurationExtensionCompatibilityMode>)([^<]*)(</ConfigurationExtensionCompatibilityMode>)"
+        ),
+        "compat_re": re.compile(r"(?s)(<CompatibilityMode>)([^<]*)(</CompatibilityMode>)"),
+    }
+
+
+def _xml_already_at_format_plan(xml_text: str, plan: dict) -> bool:
+    if not _stamps_already_target(xml_text, plan["ver"]):
+        return False
+    if any(name in xml_text for name in plan["strip_names"]):
+        return False
+    if _compat_needs_lowering(xml_text, plan):
+        return False
+    return True
+
+
+def convert_xml_to_format_version(xml_text: str, dump_format_version: str) -> str:
+    """Привести XML к профилю формата (штамп, свойства, mobile, CompatibilityMode).
+
+    Уже целевой текст возвращается тем же объектом, без прогона regex.
+    """
+    plan = _conversion_plan(dump_format_version.strip())
+    if _xml_already_at_format_plan(xml_text, plan):
+        return xml_text
+    text = xml_text
+    for name, rx in plan["prop_strips"]:
+        if name not in text:
+            continue
+        text = rx.sub("", text)
+    for name, block_rx, elem_rx in plan["mobile_strips"]:
+        if name not in text:
+            continue
+        text = block_rx.sub("", text)
+        if name in text:
+            text = elem_rx.sub("", text)
+    if "<ConfigurationExtensionCompatibilityMode>" in text:
+        text = _cap_compat_element(text, plan["ext_re"], plan["ext_mode"], plan["ext_rank"])
+    if "<CompatibilityMode>" in text:
+        text = _cap_compat_element(text, plan["compat_re"], plan["compat_mode"], plan["compat_rank"])
+    if 'version="' in text:
+        text = _XML_ATTR_VERSION_RE.sub(rf"\g<1>{plan['ver']}\g<3>", text)
     return text
