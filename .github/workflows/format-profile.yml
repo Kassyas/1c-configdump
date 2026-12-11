@@ -1,0 +1,43 @@
+name: format-profile
+
+on:
+  push:
+    paths:
+      - "scripts/lib/format-profile.json"
+      - "scripts/lib/format-profile-allowlist.json"
+      - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
+      - "scripts/lib/python/configdump/layout.py"
+      - "scripts/tools/**"
+      - "testdata/golden/**"
+      - "third_party/xsd/**"
+      - ".github/workflows/format-profile.yml"
+  pull_request:
+    paths:
+      - "scripts/lib/format-profile.json"
+      - "scripts/lib/format-profile-allowlist.json"
+      - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
+      - "scripts/lib/python/configdump/layout.py"
+      - "scripts/tools/**"
+      - "testdata/golden/**"
+      - "third_party/xsd/**"
+      - ".github/workflows/format-profile.yml"
+
+jobs:
+  smoke-and-xsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install --upgrade pip -r scripts/tools/requirements-ci.txt
+
+      - name: Extract check + convert smoke
+        run: python scripts/tools/ci_format_profile_smoke.py
+
+      - name: XSD validate (schema + admissibility + document)
+        run: python scripts/tools/validate_dump_against_xsd.py --mode all

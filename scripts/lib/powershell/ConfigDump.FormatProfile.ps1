@@ -1,11 +1,38 @@
 ﻿# Профили формата XML-выгрузки 2.13–2.20 (+ strip свойств 2.21 при понижении).
-# Эталон: пустые/голые выгрузки платформы (yellow-hammer/samples-1c-platform snapshots).
+# Источник истины: scripts/lib/format-profile.json (extract из testdata/golden + allowlist).
 # Подключается из ConfigDump.Defaults.ps1.
+
+function Get-ConfigDumpFormatProfileDataPath {
+    [CmdletBinding()]
+    param()
+    return (Join-Path -Path $PSScriptRoot -ChildPath '..\format-profile.json')
+}
+
+function Get-ConfigDumpFormatProfileData {
+    [CmdletBinding()]
+    param()
+    if (Get-Variable -Name ConfigDumpFormatProfileData -Scope Script -ErrorAction SilentlyContinue) {
+        if ($null -ne $script:ConfigDumpFormatProfileData) {
+            return $script:ConfigDumpFormatProfileData
+        }
+    }
+    $path = Get-ConfigDumpFormatProfileDataPath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "format-profile.json not found: $path (run scripts/tools/extract-format-profile.py)"
+    }
+    $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+    $script:ConfigDumpFormatProfileData = $raw | ConvertFrom-Json
+    return $script:ConfigDumpFormatProfileData
+}
 
 function Get-ConfigDumpSupportedDumpFormatVersionRange {
     [CmdletBinding()]
     param()
-    return @{ Min = '2.13'; Max = '2.20' }
+    $data = Get-ConfigDumpFormatProfileData
+    return @{
+        Min = [string]$data.supportedRange.min
+        Max = [string]$data.supportedRange.max
+    }
 }
 
 function Test-ConfigDumpFormatVersionSupported {
@@ -20,75 +47,37 @@ function Test-ConfigDumpFormatVersionSupported {
     )
 }
 
-# Свойство XML → минимальная версия формата.
 function Get-ConfigDumpFormatPropertyMinVersionMap {
     [CmdletBinding()]
     param()
-    return [ordered]@{
-        # Subsystem
-        'UseOneCommand' = '2.14'
-        # Configuration.xml
-        'DefaultReportAppearanceTemplate'  = '2.15'
-        'DatabaseTablespacesUseMode'       = '2.16'
-        'BinaryDataStorageMode'            = '2.16'
-        'AllowedIncomingShareRequestTypes' = '2.17'
-        'TypeReductionMode'                = '2.18'
-        'BinaryDataBlockStorageUseMode'    = '2.19'
-        'BinaryDataStorageLocationUse'     = '2.19'
-        'AdditionalIndexes'                = '2.19'
-        'LineNumberLength'                 = '2.20'
-        # 2.21 (8.5) — вырезать при цели ≤2.20
-        'AuxiliaryReportForm'                           = '2.21'
-        'AuxiliaryReportVariantForm'                    = '2.21'
-        'AuxiliaryReportSettingsForm'                   = '2.21'
-        'AuxiliaryDynamicListSettingsForm'              = '2.21'
-        'AuxiliaryDataHistoryChangeHistoryForm'         = '2.21'
-        'AuxiliaryDataHistoryVersionDataForm'           = '2.21'
-        'AuxiliaryDataHistoryVersionDifferencesForm'    = '2.21'
-        'AuxiliaryCollaborationSystemUsersChoiceForm'   = '2.21'
-        'MainClientApplicationWindowInterfaceVariant'   = '2.21'
-        'ClientApplicationTheme'                        = '2.21'
-        'ClientApplicationWindowsOpenVariant'           = '2.21'
-        'Caption'                                       = '2.21'
-        'ShortCaption'                                  = '2.21'
-        'Version85InterfaceMigrationMode'               = '2.21'
-        # 2.22+
-        'DynamicDataRestructuringUseMode'               = '2.22'
+    $data = Get-ConfigDumpFormatProfileData
+    $map = [ordered]@{}
+    foreach ($p in $data.propertyMinVersion.PSObject.Properties) {
+        $map[$p.Name] = [string]$p.Value
     }
+    return $map
 }
 
 function Get-ConfigDumpFormatMobileFunctionalityMinVersionMap {
     [CmdletBinding()]
     param()
-    return [ordered]@{
-        'Videoconferences'                         = '2.15'
-        'NFC'                                      = '2.16'
-        'DocumentScanning'                         = '2.16'
-        'SpeechToText'                             = '2.17'
-        'Geofences'                                = '2.17'
-        'IncomingShareRequests'                    = '2.17'
-        'AllIncomingShareRequestsTypesProcessing'  = '2.17'
-        'TextToSpeech'                             = '2.18'
+    $data = Get-ConfigDumpFormatProfileData
+    $map = [ordered]@{}
+    foreach ($p in $data.mobileFunctionalityMinVersion.PSObject.Properties) {
+        $map[$p.Name] = [string]$p.Value
     }
+    return $map
 }
 
-# Базовый список mobile (формат 2.13) + добавления по версиям.
 function Get-ConfigDumpFormatMobileFunctionalitiesForVersion {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string] $DumpFormatVersion
     )
+    $data = Get-ConfigDumpFormatProfileData
     $list = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($n in @(
-            'Biometrics', 'Location', 'BackgroundLocation', 'BluetoothPrinters', 'WiFiPrinters',
-            'Contacts', 'Calendars', 'PushNotifications', 'LocalNotifications', 'InAppPurchases',
-            'PersonalComputerFileExchange', 'Ads', 'NumberDialing', 'CallProcessing', 'CallLog',
-            'AutoSendSMS', 'ReceiveSMS', 'SMSLog', 'Camera', 'Microphone', 'MusicLibrary',
-            'PictureAndVideoLibraries', 'AudioPlaybackAndVibration', 'BackgroundAudioPlaybackAndVibration',
-            'InstallPackages', 'OSBackup', 'ApplicationUsageStatistics', 'BarcodeScanning',
-            'BackgroundAudioRecording', 'AllFilesAccess'
-        )) {
-        $list.Add($n) | Out-Null
+    foreach ($n in @($data.mobileBaseList)) {
+        $list.Add([string]$n) | Out-Null
     }
     $map = Get-ConfigDumpFormatMobileFunctionalityMinVersionMap
     foreach ($name in $map.Keys) {
@@ -104,11 +93,16 @@ function Get-ConfigDumpFormatUsedMobileApplicationFunctionalitiesXml {
     param(
         [Parameter(Mandatory = $true)][string] $DumpFormatVersion
     )
+    $data = Get-ConfigDumpFormatProfileData
+    $useTrue = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($data.mobileUseTrue)) {
+        [void]$useTrue.Add([string]$n)
+    }
     $names = Get-ConfigDumpFormatMobileFunctionalitiesForVersion -DumpFormatVersion $DumpFormatVersion
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("`t`t`t<UsedMobileApplicationFunctionalities>")
     foreach ($name in $names) {
-        $use = if ($name -eq 'Biometrics' -or $name -eq 'OSBackup') { 'true' } else { 'false' }
+        $use = if ($useTrue.Contains($name)) { 'true' } else { 'false' }
         [void]$sb.AppendLine("`t`t`t`t<app:functionality>")
         [void]$sb.AppendLine("`t`t`t`t`t<app:functionality>$name</app:functionality>")
         [void]$sb.AppendLine("`t`t`t`t`t<app:use>$use</app:use>")
@@ -150,15 +144,39 @@ function Get-ConfigDumpFormatProfileDefaults {
         [Parameter(Mandatory = $true)][string] $DumpFormatVersion
     )
     $fmt = $DumpFormatVersion.Trim()
+    $data = Get-ConfigDumpFormatProfileData
     $compat = Get-ConfigDumpCompatibilityModeForFormatVersion -DumpFormatVersion $fmt
+
+    $interfaceCompat = 'Taxi'
+    $modality = 'DontUse'
+    $syncCall = 'DontUse'
+    $dbTables = 'DontUse'
+    $extCompat = $compat
+    $defaultsNode = $null
+    if ($data.defaultsByFormat -and $data.defaultsByFormat.PSObject.Properties.Name -contains $fmt) {
+        $defaultsNode = $data.defaultsByFormat.$fmt
+    }
+    if ($defaultsNode) {
+        if ($defaultsNode.InterfaceCompatibilityMode) { $interfaceCompat = [string]$defaultsNode.InterfaceCompatibilityMode }
+        if ($defaultsNode.ModalityUseMode) { $modality = [string]$defaultsNode.ModalityUseMode }
+        if ($defaultsNode.SynchronousPlatformExtensionAndAddInCallUseMode) {
+            $syncCall = [string]$defaultsNode.SynchronousPlatformExtensionAndAddInCallUseMode
+        }
+        if ($defaultsNode.DatabaseTablespacesUseMode) { $dbTables = [string]$defaultsNode.DatabaseTablespacesUseMode }
+        if ($defaultsNode.CompatibilityMode) { $compat = [string]$defaultsNode.CompatibilityMode }
+        if ($defaultsNode.ConfigurationExtensionCompatibilityMode) {
+            $extCompat = [string]$defaultsNode.ConfigurationExtensionCompatibilityMode
+        }
+    }
+
     return [pscustomobject]@{
         DumpFormatVersion                               = $fmt
         CompatibilityMode                               = $compat
-        ConfigurationExtensionCompatibilityMode         = $compat
-        InterfaceCompatibilityMode                      = 'Taxi'
-        ModalityUseMode                                 = 'DontUse'
-        SynchronousPlatformExtensionAndAddInCallUseMode = 'DontUse'
-        DatabaseTablespacesUseMode                      = 'DontUse'
+        ConfigurationExtensionCompatibilityMode         = $extCompat
+        InterfaceCompatibilityMode                      = $interfaceCompat
+        ModalityUseMode                                 = $modality
+        SynchronousPlatformExtensionAndAddInCallUseMode = $syncCall
+        DatabaseTablespacesUseMode                      = $dbTables
         IncludeDefaultReportAppearanceTemplate          = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'DefaultReportAppearanceTemplate')
         IncludeDatabaseTablespacesUseMode               = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'DatabaseTablespacesUseMode')
         IncludeAllowedIncomingShareRequestTypes         = (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion $fmt -PropertyName 'AllowedIncomingShareRequestTypes')
@@ -196,7 +214,6 @@ function Remove-ConfigDumpMobileFunctionalityBlock {
     )
 }
 
-# Ранг CompatibilityMode для сравнения «новее цели».
 function Get-ConfigDumpCompatibilityModeRank {
     [CmdletBinding()]
     param(
@@ -254,11 +271,9 @@ function Convert-ConfigDumpXmlToFormatVersion {
             continue
         }
         $text = Remove-ConfigDumpMobileFunctionalityBlock -XmlText $text -FunctionalityName $fn
-        # На случай голого тега вне блока mobile.
         $text = Remove-ConfigDumpXmlElementsByLocalName -XmlText $text -LocalName $fn
     }
 
-    # CompatibilityMode — только если текущее значение новее целевого профиля.
     $text = Update-ConfigDumpCompatibilityModeElementIfNewer -XmlText $text -ElementLocalName 'ConfigurationExtensionCompatibilityMode' -TargetMode ([string]$profile.ConfigurationExtensionCompatibilityMode)
     $text = Update-ConfigDumpCompatibilityModeElementIfNewer -XmlText $text -ElementLocalName 'CompatibilityMode' -TargetMode ([string]$profile.CompatibilityMode)
 

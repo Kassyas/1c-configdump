@@ -25,6 +25,8 @@ Desktop.ini
 /out/
 /_tmp*/
 /_tmp_*/
+/testdata/_fetch_*/
+/testdata/_fetch_*/
 
 # Артефакты выгрузки / загрузки
 *.cf

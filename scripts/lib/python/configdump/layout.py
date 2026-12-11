@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Пути пакета и профили формата XML-выгрузки 2.13–2.20."""
+"""Пути пакета и профили формата XML-выгрузки (из format-profile.json)."""
 from __future__ import annotations
 
+import json
 import re
+from functools import lru_cache
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -11,101 +13,11 @@ SCRIPTS_DIR = PACKAGE_DIR.parents[2]
 LIB_DIR = PACKAGE_DIR.parents[1]
 PYTHON_LIB_DIR = PACKAGE_DIR.parent
 
+FORMAT_PROFILE_PATH = LIB_DIR / "format-profile.json"
+
 # Имена корней выгрузки по умолчанию (переопределяются CLI/настройками).
 DEFAULT_MAIN_CONFIG_ROOT = "Конфигурация"
 DEFAULT_EXTENSION_ROOT = "Расширение"
-
-# Версия формата XML по умолчанию (MetaDataObject/@version). См. профили 2.13–2.20.
-DEFAULT_DUMP_FORMAT_VERSION = "2.20"
-SUPPORTED_DUMP_FORMAT_MIN = "2.13"
-SUPPORTED_DUMP_FORMAT_MAX = "2.20"
-
-# Свойство → минимальная версия формата (эталон samples-1c-platform / XSD).
-FORMAT_PROPERTY_MIN_VERSION = {
-    "UseOneCommand": "2.14",
-    "DefaultReportAppearanceTemplate": "2.15",
-    "DatabaseTablespacesUseMode": "2.16",
-    "BinaryDataStorageMode": "2.16",
-    "AllowedIncomingShareRequestTypes": "2.17",
-    "TypeReductionMode": "2.18",
-    "BinaryDataBlockStorageUseMode": "2.19",
-    "BinaryDataStorageLocationUse": "2.19",
-    "AdditionalIndexes": "2.19",
-    "LineNumberLength": "2.20",
-    # 2.21 (8.5) — вырезать при цели ≤2.20
-    "AuxiliaryReportForm": "2.21",
-    "AuxiliaryReportVariantForm": "2.21",
-    "AuxiliaryReportSettingsForm": "2.21",
-    "AuxiliaryDynamicListSettingsForm": "2.21",
-    "AuxiliaryDataHistoryChangeHistoryForm": "2.21",
-    "AuxiliaryDataHistoryVersionDataForm": "2.21",
-    "AuxiliaryDataHistoryVersionDifferencesForm": "2.21",
-    "AuxiliaryCollaborationSystemUsersChoiceForm": "2.21",
-    "MainClientApplicationWindowInterfaceVariant": "2.21",
-    "ClientApplicationTheme": "2.21",
-    "ClientApplicationWindowsOpenVariant": "2.21",
-    "Caption": "2.21",
-    "ShortCaption": "2.21",
-    "Version85InterfaceMigrationMode": "2.21",
-    # 2.22+
-    "DynamicDataRestructuringUseMode": "2.22",
-}
-
-# UsedMobileApplicationFunctionalities → мин. версия формата.
-FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION = {
-    "Videoconferences": "2.15",
-    "NFC": "2.16",
-    "DocumentScanning": "2.16",
-    "SpeechToText": "2.17",
-    "Geofences": "2.17",
-    "IncomingShareRequests": "2.17",
-    "AllIncomingShareRequestsTypesProcessing": "2.17",
-    "TextToSpeech": "2.18",
-}
-
-_MOBILE_BASE = (
-    "Biometrics",
-    "Location",
-    "BackgroundLocation",
-    "BluetoothPrinters",
-    "WiFiPrinters",
-    "Contacts",
-    "Calendars",
-    "PushNotifications",
-    "LocalNotifications",
-    "InAppPurchases",
-    "PersonalComputerFileExchange",
-    "Ads",
-    "NumberDialing",
-    "CallProcessing",
-    "CallLog",
-    "AutoSendSMS",
-    "ReceiveSMS",
-    "SMSLog",
-    "Camera",
-    "Microphone",
-    "MusicLibrary",
-    "PictureAndVideoLibraries",
-    "AudioPlaybackAndVibration",
-    "BackgroundAudioPlaybackAndVibration",
-    "InstallPackages",
-    "OSBackup",
-    "ApplicationUsageStatistics",
-    "BarcodeScanning",
-    "BackgroundAudioRecording",
-    "AllFilesAccess",
-)
-
-_PLATFORM_MINOR_BY_FORMAT = {
-    "2.13": 20,
-    "2.14": 21,
-    "2.15": 22,
-    "2.16": 23,
-    "2.17": 24,
-    "2.18": 25,
-    "2.19": 26,
-    "2.20": 27,
-}
 
 _ELEMENT_RE_TMPL = (
     r"(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?{name}(?:\s[^>]*)?(?:/>|>.*?</(?:[A-Za-z0-9_]+:)?{name}>)"
@@ -127,6 +39,20 @@ _ANY_NON_XML_DECL_VERSION_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=1)
+def load_format_profile() -> dict:
+    if not FORMAT_PROFILE_PATH.is_file():
+        raise FileNotFoundError(
+            f"format-profile.json not found: {FORMAT_PROFILE_PATH} "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    return json.loads(FORMAT_PROFILE_PATH.read_text(encoding="utf-8"))
+
+
+def _profile() -> dict:
+    return load_format_profile()
+
+
 def _parse_format_version(ver: str) -> tuple[int, int, int]:
     parts = [int(x) for x in ver.split(".")]
     while len(parts) < 3:
@@ -136,6 +62,31 @@ def _parse_format_version(ver: str) -> tuple[int, int, int]:
 
 def format_version_at_least(current: str, minimum: str) -> bool:
     return _parse_format_version(current.strip()) >= _parse_format_version(minimum.strip())
+
+
+SUPPORTED_DUMP_FORMAT_MIN = "2.13"
+SUPPORTED_DUMP_FORMAT_MAX = "2.20"
+DEFAULT_DUMP_FORMAT_VERSION = "2.20"
+FORMAT_PROPERTY_MIN_VERSION: dict[str, str] = {}
+FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION: dict[str, str] = {}
+
+
+def _refresh_public_constants() -> None:
+    global SUPPORTED_DUMP_FORMAT_MIN, SUPPORTED_DUMP_FORMAT_MAX, DEFAULT_DUMP_FORMAT_VERSION
+    global FORMAT_PROPERTY_MIN_VERSION, FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION
+    p = _profile()
+    SUPPORTED_DUMP_FORMAT_MIN = p["supportedRange"]["min"]
+    SUPPORTED_DUMP_FORMAT_MAX = p["supportedRange"]["max"]
+    DEFAULT_DUMP_FORMAT_VERSION = SUPPORTED_DUMP_FORMAT_MAX
+    FORMAT_PROPERTY_MIN_VERSION = dict(p["propertyMinVersion"])
+    FORMAT_MOBILE_FUNCTIONALITY_MIN_VERSION = dict(p["mobileFunctionalityMinVersion"])
+
+
+try:
+    _refresh_public_constants()
+except FileNotFoundError:
+    # Allow import during bootstrap before first extract; callers will fail clearly later.
+    pass
 
 
 def format_version_supported(dump_format_version: str) -> bool:
@@ -162,9 +113,13 @@ def format_allows_mobile_functionality(
 
 def compatibility_mode_for_format(dump_format_version: str) -> str:
     fmt = dump_format_version.strip()
+    p = _profile()
+    defaults = p.get("defaultsByFormat", {}).get(fmt)
+    if defaults and defaults.get("CompatibilityMode"):
+        return str(defaults["CompatibilityMode"])
     if format_version_at_least(fmt, "2.21"):
         return "Version8_5_1"
-    minor = _PLATFORM_MINOR_BY_FORMAT.get(fmt, 27)
+    minor = p.get("platformMinorByFormat", {}).get(fmt, 27)
     return f"Version8_3_{minor}"
 
 

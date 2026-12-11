@@ -33,6 +33,7 @@
 - [Типовые сценарии](#типовые-сценарии)
 - [Устранение неполадок](#устранение-неполадок)
 - [Структура DestRoot после sync](#структура-destroot-после-sync)
+- [Интеграционные тесты Load](#интеграционные-тесты-load)
 - [Лицензия](#лицензия)
 
 ---
@@ -80,7 +81,7 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 | **Ниже 2.13 / 8.3.20** | не поддерживается |
 | **Выше 2.20 (в т.ч. 8.5 / 2.21)** | штамп из пути платформы учитывается; полный профиль 2.21+ не гарантируется |
 
-Профиль формата (эталон пустых/голых выгрузок платформы): набор свойств `Configuration.xml`, значения совместимости, `TypeReductionMode` / `LineNumberLength`, состав `UsedMobileApplicationFunctionalities`.
+Профиль формата (эталон пустых/голых выгрузок платформы): набор свойств `Configuration.xml`, значения совместимости, `TypeReductionMode` / `LineNumberLength`, состав `UsedMobileApplicationFunctionalities`. Источники истины и обновление артефакта: [docs/format-profile-sources.md](docs/format-profile-sources.md) (`testdata/golden` → `scripts/lib/format-profile.json`; XSD в `third_party/xsd` для доп. валидации).
 
 При `Load-ConfigurationFromFiles` целевой формат берётся из релиза в `-PathTo1C`. Перед `/LoadConfigFromFiles` дерево XML приводится к профилю этой версии: штампы `version=`, вырезание свойств и mobile-функций новее цели, подстановка `CompatibilityMode` / `ConfigurationExtensionCompatibilityMode`.
 
@@ -514,6 +515,10 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 ```
 
 ---
+
+## Интеграционные тесты Load
+
+Матрица загрузки срезов ERP в форматы 2.20/2.21 вынесена в отдельный **приватный** репозиторий: [Kassyas/1c-configdump-load-tests](https://github.com/Kassyas/1c-configdump-load-tests).
 
 ## Лицензия
 
