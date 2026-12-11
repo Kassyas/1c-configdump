@@ -47,6 +47,15 @@
     "parentLocalName": "Properties",
     "ownerLocalName": "Configuration"
   },
+  "ambiguousPropertyNames": [
+    "Caption",
+    "ShortCaption",
+    "ClientApplicationTheme"
+  ],
+  "mobileStripScope": {
+    "parentLocalName": "functionality",
+    "ownerLocalName": "UsedMobileApplicationFunctionalities"
+  },
   "propertyScope": {
     "AdditionalIndexes": {
       "role": "objectProperty",
@@ -129,11 +138,16 @@
       "kind": "xsdVsPlatformDocumentGap",
       "name": "AttributePropertySequence",
       "messageSubstrings": [
-        "FillChecking': This element is not expected. Expected is one of (",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Indexing, {http://v8.1c.ru/8.3/MDClasses}DataHistory, {http://v8.1c.ru/8.3/MDClasses}NameInDataSource ).",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Indexing, {http://v8.1c.ru/8.3/MDClasses}DataHistory, {http://v8.1c.ru/8.3/MDClasses}NameInDataSource, {http://v8.1c.ru/8.3/MDClasses}BinaryDataStorageLocationUse, {http://v8.1c.ru/8.3/MDClasses}BinaryDataStorageLocationUseField ).",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Use, {http://v8.1c.ru/8.3/MDClasses}ScheduleLink ).",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Use, {http://v8.1c.ru/8.3/MDClasses}ScheduleLink, {http://v8.1c.ru/8.3/MDClasses}BinaryDataStorageLocationUse, {http://v8.1c.ru/8.3/MDClasses}BinaryDataStorageLocationUseField ).",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Master, {http://v8.1c.ru/8.3/MDClasses}MainFilter, {http://v8.1c.ru/8.3/MDClasses}DataHistory, {http://v8.1c.ru/8.3/MDClasses}Balance, {http://v8.1c.ru/8.3/MDClasses}AccountingFlag ).",
+        "FillChecking': This element is not expected. Expected is one of ( {http://v8.1c.ru/8.3/MDClasses}Master, {http://v8.1c.ru/8.3/MDClasses}MainFilter, {http://v8.1c.ru/8.3/MDClasses}DataHistory, {http://v8.1c.ru/8.3/MDClasses}Balance, {http://v8.1c.ru/8.3/MDClasses}AccountingFlag, {http://v8.1c.ru/8.3/MDClasses}TypeReductionMode ).",
         "Indexing': This element is not expected",
         "DenyIncompleteValues': This element is not expected"
       ],
-      "reason": "Attribute/dimension/resource property order in platform dumps diverges from strict XSD sequences (FillChecking/Indexing/DenyIncompleteValues/TypeReductionMode/BinaryData*)."
+      "reason": "Attribute/dimension/resource property order in platform dumps diverges from strict XSD sequences. FillChecking is limited to the observed Expected-is-one-of lists. Indexing and DenyIncompleteValues stay broader: some versions emit a bare 'This element is not expected.' with no Expected clause, and a substring that covers that bare message also covers every longer variant."
     },
     {
       "kind": "compatibilityModeEnumIncompleteInXsd",

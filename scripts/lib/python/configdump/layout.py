@@ -19,19 +19,25 @@ FORMAT_PROFILE_PATH = LIB_DIR / "format-profile.json"
 DEFAULT_MAIN_CONFIG_ROOT = "Конфигурация"
 DEFAULT_EXTENSION_ROOT = "Расширение"
 
-# Неуникальные local-name: без ownerLocalName не вырезаем (то же множество в extract и FormatProfile.ps1).
-_AMBIGUOUS_STRIP_NAMES = frozenset({"Caption", "ShortCaption", "ClientApplicationTheme"})
 # Контракт с PowerShell: тот же разбор тегов, что Get-ConfigDumpXmlTagRegex.
 _TAG_RE = re.compile(
     "<(?P<slash>/)?(?P<name>(?:[A-Za-z0-9_]+:)?[A-Za-z_][A-Za-z0-9_]*)"
     "(?P<rest>(?:\"[^\"]*\"|'[^']*'|[^\"'/>])*)(?P<self>/)?>"
 )
-_MOBILE_BLOCK_RE_TMPL = (
-    r"(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?functionality>\s*"
-    r"<(?:[A-Za-z0-9_]+:)?functionality>\s*{name}\s*</(?:[A-Za-z0-9_]+:)?functionality>\s*"
-    r"<(?:[A-Za-z0-9_]+:)?use>[^<]*</(?:[A-Za-z0-9_]+:)?use>\s*"
-    r"</(?:[A-Za-z0-9_]+:)?functionality>"
-)
+# Форматы ниже реестра профиля. Та же таблица, что $belowProfile в
+# Get-ConfigDumpCompatibilityModeForFormatVersion (ConfigDump.Defaults.ps1).
+_PLATFORM_MINOR_BELOW_PROFILE = {
+    "2.4": 10,
+    "2.5": 11,
+    "2.6": 12,
+    "2.7": 13,
+    "2.8": 14,
+    "2.9": 15,
+    "2.9.1": 16,
+    "2.10": 17,
+    "2.11": 18,
+    "2.12": 19,
+}
 _XML_ATTR_VERSION_RE = re.compile(
     r'(?<!<\?xml )(\bversion=")([0-9]+(?:\.[0-9]+){1,2})(")'
 )
@@ -171,12 +177,18 @@ def format_allows_mobile_functionality(
 
 
 def _compatibility_mode_from_platform_map(fmt: str, profile: dict) -> str:
-    """Как Get-ConfigDumpCompatibilityModeForFormatVersion: карта профиля, затем 2.21+, затем max."""
+    """Как Get-ConfigDumpCompatibilityModeForFormatVersion.
+
+    Карта профиля, затем 2.21+, затем таблица форматов ниже реестра, затем max.
+    """
     minors = profile.get("platformMinorByFormat") or {}
     if fmt in minors:
         return f"Version8_3_{int(minors[fmt])}"
     if format_version_at_least(fmt, "2.21"):
         return "Version8_5_1"
+    below = _PLATFORM_MINOR_BELOW_PROFILE.get(fmt)
+    if below is not None:
+        return f"Version8_3_{below}"
     max_fmt = str((profile.get("supportedRange") or {}).get("max") or "")
     if max_fmt in minors:
         return f"Version8_3_{int(minors[max_fmt])}"
@@ -406,10 +418,29 @@ def _apply_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return text if new == text else new
 
 
+def _ambiguous_strip_names(profile: dict | None = None) -> frozenset[str]:
+    """Имена, которые нельзя снимать без ownerLocalName. Список только из профиля."""
+    raw = (profile if profile is not None else _profile()).get("ambiguousPropertyNames")
+    if not isinstance(raw, list):
+        raise ValueError(
+            "format-profile.json ambiguousPropertyNames is missing "
+            "(run scripts/tools/extract-format-profile.py)"
+        )
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError(
+                "format-profile.json ambiguousPropertyNames entries must be non-empty strings "
+                "(run scripts/tools/extract-format-profile.py)"
+            )
+        names.append(item)
+    return frozenset(names)
+
+
 def _rule_matches(
     local: str,
-    stack: list[tuple[str, int, bool]],
-    by_name: dict[str, list[tuple[str, str]]],
+    stack: list,
+    by_name: dict,
 ) -> bool:
     opts = by_name.get(local)
     if not opts or not stack:
@@ -428,26 +459,31 @@ def _rule_matches(
     return False
 
 
-def _remove_scoped_property_elements(
-    xml_text: str, rules: tuple[tuple[str, str, str, str], ...]
+def _names_hit(xml_text: str, by_name: dict) -> bool:
+    return any(name and name in xml_text for name in by_name)
+
+
+def _remove_scoped_elements(
+    xml_text: str,
+    prop_by_name: dict[str, tuple[tuple[str, str], ...]],
+    mobile_by_name: dict[str, tuple[tuple[str, str], ...]],
 ) -> str:
-    """Снять элементы, чей родитель (и владелец, если задан) совпадает с правилом.
+    """Снять свойства и mobile-блоки одним обходом стека тегов.
 
-    Пустой parent и неоднозначное имя без owner не снимаются по всему файлу.
+    Комментарии, CDATA и инструкции разбора пропускаются. Свойство снимается,
+    если родитель и владелец совпали с правилом. Mobile-имя — текст вложенного
+    элемента с тем же local-name, что родитель; снимается весь родительский элемент,
+    и только если владелец из правила есть среди предков.
     """
-    if not xml_text or not rules:
+    if not xml_text:
         return xml_text
-    by_name: dict[str, list[tuple[str, str]]] = {}
-    for name, parent, owner, _role in rules:
-        if not name or not parent:
-            continue
-        if name in _AMBIGUOUS_STRIP_NAMES and not owner:
-            continue
-        by_name.setdefault(name, []).append((parent, owner))
-    if not by_name or not any(name in xml_text for name in by_name):
+    prop_hit = bool(prop_by_name) and _names_hit(xml_text, prop_by_name)
+    mobile_hit = bool(mobile_by_name) and _names_hit(xml_text, mobile_by_name)
+    if not prop_hit and not mobile_hit:
         return xml_text
 
-    stack: list[tuple[str, int, bool]] = []
+    # local, start, remove, open_end
+    stack: list[tuple[str, int, bool, int]] = []
     spans: list[tuple[int, int]] = []
     i = 0
     n = len(xml_text)
@@ -470,17 +506,24 @@ def _remove_scoped_property_elements(
         is_self = bool(match.group("self"))
         if is_close:
             if stack and stack[-1][0] == local:
-                _open_local, start, remove = stack.pop()
+                _open_local, start, remove, open_end = stack.pop()
+                if mobile_hit and stack and local == stack[-1][0]:
+                    inner = xml_text[open_end : match.start()]
+                    if "<" not in inner:
+                        key = inner.strip()
+                        if key and _rule_matches(key, stack, mobile_by_name):
+                            parent_local, parent_start, _parent_remove, parent_open_end = stack[-1]
+                            stack[-1] = (parent_local, parent_start, True, parent_open_end)
                 if remove:
                     spans.append((_expand_element_start(xml_text, start), match.end()))
             i = match.end()
             continue
-        remove = _rule_matches(local, stack, by_name)
+        remove = bool(prop_hit) and _rule_matches(local, stack, prop_by_name)
         if is_self:
             if remove:
                 spans.append((_expand_element_start(xml_text, match.start()), match.end()))
         else:
-            stack.append((local, match.start(), remove))
+            stack.append((local, match.start(), remove, match.end()))
         i = match.end()
     return _apply_spans(xml_text, spans)
 
@@ -495,68 +538,67 @@ def _require_rule_list(key: str) -> list:
     return rules
 
 
-def _property_rule_might_apply(xml_text: str, rule: tuple[str, str, str, str]) -> bool:
-    """Грубая проверка: имя, родитель и владелец встречаются как теги. Ложных пропусков нет."""
-    name, parent, owner, _role = rule
-    if not name or not parent or name not in xml_text:
-        return False
-    if name in _AMBIGUOUS_STRIP_NAMES and not owner:
-        return False
-    if not _open_tag_present(xml_text, parent):
-        return False
-    if owner and not _open_tag_present(xml_text, owner):
-        return False
-    return True
+def _group_scope_rules(
+    rows: list[tuple[str, str, str]],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for name, parent, owner in rows:
+        grouped.setdefault(name, []).append((parent, owner))
+    return {name: tuple(opts) for name, opts in grouped.items()}
 
 
-def _mobile_rule_might_apply(xml_text: str, name: str, parent: str) -> bool:
-    if not name or name not in xml_text:
-        return False
-    return _open_tag_present(xml_text, parent or "functionality")
+def _scoped_rules_might_apply(xml_text: str, by_name: dict) -> bool:
+    """Грубая проверка по всем правилам сразу: имя, родитель и владелец как теги.
+
+    Ложных пропусков нет: совпадение подстроки имени или тега вне scope
+    лишь откладывает ранний выход, точное снятие делает обход стека.
+    """
+    for name, opts in by_name.items():
+        if not name or name not in xml_text:
+            continue
+        for parent, owner in opts:
+            if not parent or not _open_tag_present(xml_text, parent):
+                continue
+            if owner and not _open_tag_present(xml_text, owner):
+                continue
+            return True
+    return False
 
 
-@lru_cache(maxsize=32)
-def _conversion_plan(ver: str) -> dict:
-    """Один план на версию: scoped-правила strip, оба CompatibilityMode, regex mobile-блока."""
-    prop_rules: list[tuple[str, str, str, str]] = []
-    for raw in _require_rule_list("propertyStripRules"):
+def _scope_rows(key: str, ver: str, ambiguous: frozenset[str]) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    for raw in _require_rule_list(key):
         if not isinstance(raw, dict):
             continue
         name = str(raw.get("name") or "")
         minimum = str(raw.get("minVersion") or "")
         parent = str(raw.get("parentLocalName") or "")
         owner = str(raw.get("ownerLocalName") or "")
-        role = str(raw.get("role") or "")
         if not name or not minimum or not parent:
             continue
-        if name in _AMBIGUOUS_STRIP_NAMES and not owner:
+        if name in ambiguous and not owner:
             continue
         if format_version_at_least(ver, minimum):
             continue
-        prop_rules.append((name, parent, owner, role))
-    mobile_strips: list[tuple[str, str, re.Pattern[str]]] = []
-    for raw in _require_rule_list("mobileStripRules"):
-        if not isinstance(raw, dict):
-            continue
-        name = str(raw.get("name") or "")
-        minimum = str(raw.get("minVersion") or "")
-        parent = str(raw.get("parentLocalName") or "") or "functionality"
-        if not name or not minimum:
-            continue
-        if format_version_at_least(ver, minimum):
-            continue
-        mobile_strips.append(
-            (
-                name,
-                parent,
-                re.compile(_MOBILE_BLOCK_RE_TMPL.format(name=re.escape(name))),
-            )
-        )
+        rows.append((name, parent, owner))
+    return rows
+
+
+@lru_cache(maxsize=32)
+def _conversion_plan(ver: str) -> dict:
+    """Один план на версию: словари strip по имени, оба CompatibilityMode.
+
+    Словарь правил собирается здесь, а не заново на каждый файл.
+    """
+    profile = _profile()
+    ambiguous = _ambiguous_strip_names(profile)
+    prop_by_name = _group_scope_rules(_scope_rows("propertyStripRules", ver, ambiguous))
+    mobile_by_name = _group_scope_rules(_scope_rows("mobileStripRules", ver, ambiguous))
     compat, ext = compatibility_modes_for_format(ver)
     return {
         "ver": ver,
-        "prop_rules": tuple(prop_rules),
-        "mobile_strips": tuple(mobile_strips),
+        "prop_by_name": prop_by_name,
+        "mobile_by_name": mobile_by_name,
         "compat_mode": compat,
         "ext_mode": ext,
         "compat_rank": _compatibility_mode_rank(compat),
@@ -571,12 +613,10 @@ def _conversion_plan(ver: str) -> dict:
 def _xml_already_at_format_plan(xml_text: str, plan: dict) -> bool:
     if not _stamps_already_target(xml_text, plan["ver"]):
         return False
-    for rule in plan["prop_rules"]:
-        if _property_rule_might_apply(xml_text, rule):
-            return False
-    for name, parent, _rx in plan["mobile_strips"]:
-        if _mobile_rule_might_apply(xml_text, name, parent):
-            return False
+    if _scoped_rules_might_apply(xml_text, plan["prop_by_name"]):
+        return False
+    if _scoped_rules_might_apply(xml_text, plan["mobile_by_name"]):
+        return False
     if _compat_needs_lowering(xml_text, plan):
         return False
     return True
@@ -587,17 +627,13 @@ def _xml_already_at_format_plan(xml_text: str, plan: dict) -> bool:
 def convert_xml_to_format_version(xml_text: str, dump_format_version: str) -> str:
     """Привести XML к профилю формата (штамп, свойства, mobile, CompatibilityMode).
 
-    Уже целевой текст возвращается тем же объектом, без прогона regex.
-    Свойства снимаются только в scope правила (родитель и, для конфигурации, владелец).
+    Уже целевой текст возвращается тем же объектом, без обхода тегов.
+    Свойства и mobile снимаются только в scope правила (родитель и владелец).
     """
     plan = _conversion_plan(dump_format_version.strip())
     if _xml_already_at_format_plan(xml_text, plan):
         return xml_text
-    text = _remove_scoped_property_elements(xml_text, plan["prop_rules"])
-    for name, _parent, block_rx in plan["mobile_strips"]:
-        if name not in text:
-            continue
-        text = block_rx.sub("", text)
+    text = _remove_scoped_elements(xml_text, plan["prop_by_name"], plan["mobile_by_name"])
     if "<ConfigurationExtensionCompatibilityMode>" in text:
         text = _cap_compat_element(text, plan["ext_re"], plan["ext_mode"], plan["ext_rank"])
     if "<CompatibilityMode>" in text:

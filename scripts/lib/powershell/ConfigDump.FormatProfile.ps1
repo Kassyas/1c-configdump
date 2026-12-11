@@ -1,6 +1,6 @@
 ﻿# Профили формата XML-выгрузки 2.13–2.20 (+ strip свойств 2.21 при понижении).
 # Источник истины: scripts/lib/format-profile.json (extract из testdata/golden + allowlist).
-# Strip свойств — по propertyStripRules (родитель и, для конфигурации, владелец), не по голому local-name.
+# Strip свойств и mobile — один обход стека тегов по правилам (родитель и владелец), не по голому local-name.
 # Подключается из ConfigDump.Defaults.ps1.
 
 function Get-ConfigDumpFormatProfileDataPath {
@@ -64,26 +64,34 @@ function Test-ConfigDumpFormatVersionSupported {
     )
 }
 
+function Get-ConfigDumpFormatNamedMinVersionMap {
+    param(
+        [Parameter(Mandatory = $true)][string] $Key
+    )
+    $data = Get-ConfigDumpFormatProfileData
+    $map = [ordered]@{}
+    $prop = $data.PSObject.Properties[$Key]
+    if ($null -ne $prop -and $null -ne $prop.Value) {
+        foreach ($p in $prop.Value.PSObject.Properties) {
+            $map[$p.Name] = [string]$p.Value
+        }
+    }
+    if ($map.Count -eq 0) {
+        throw ("format-profile.json {0} is missing or empty; refusing to treat every name as allowed (run scripts/tools/extract-format-profile.py)" -f $Key)
+    }
+    return $map
+}
+
 function Get-ConfigDumpFormatPropertyMinVersionMap {
     [CmdletBinding()]
     param()
-    $data = Get-ConfigDumpFormatProfileData
-    $map = [ordered]@{}
-    foreach ($p in $data.propertyMinVersion.PSObject.Properties) {
-        $map[$p.Name] = [string]$p.Value
-    }
-    return $map
+    return (Get-ConfigDumpFormatNamedMinVersionMap -Key 'propertyMinVersion')
 }
 
 function Get-ConfigDumpFormatMobileFunctionalityMinVersionMap {
     [CmdletBinding()]
     param()
-    $data = Get-ConfigDumpFormatProfileData
-    $map = [ordered]@{}
-    foreach ($p in $data.mobileFunctionalityMinVersion.PSObject.Properties) {
-        $map[$p.Name] = [string]$p.Value
-    }
-    return $map
+    return (Get-ConfigDumpFormatNamedMinVersionMap -Key 'mobileFunctionalityMinVersion')
 }
 
 function Get-ConfigDumpFormatMobileFunctionalitiesForVersion {
@@ -206,14 +214,30 @@ function Get-ConfigDumpFormatProfileDefaults {
     }
 }
 
+function Get-ConfigDumpAmbiguousStripNameSet {
+    if ((Get-Variable -Name ConfigDumpAmbiguousStripNameSet -Scope Script -ErrorAction SilentlyContinue) -and $null -ne $script:ConfigDumpAmbiguousStripNameSet) {
+        return $script:ConfigDumpAmbiguousStripNameSet
+    }
+    $data = Get-ConfigDumpFormatProfileData
+    $prop = $data.PSObject.Properties['ambiguousPropertyNames']
+    if ($null -eq $prop -or $null -eq $prop.Value) {
+        throw 'format-profile.json has no ambiguousPropertyNames (run scripts/tools/extract-format-profile.py)'
+    }
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in @($prop.Value)) {
+        $name = [string]$item
+        if (-not [string]::IsNullOrEmpty($name)) {
+            [void]$set.Add($name)
+        }
+    }
+    $script:ConfigDumpAmbiguousStripNameSet = $set
+    return $set
+}
+
 function Test-ConfigDumpAmbiguousStripName {
     param([AllowEmptyString()][string] $Name)
-    $cmp = [System.StringComparison]::Ordinal
-    return (
-        [string]::Equals($Name, 'Caption', $cmp) -or
-        [string]::Equals($Name, 'ShortCaption', $cmp) -or
-        [string]::Equals($Name, 'ClientApplicationTheme', $cmp)
-    )
+    if ([string]::IsNullOrEmpty($Name)) { return $false }
+    return (Get-ConfigDumpAmbiguousStripNameSet).Contains($Name)
 }
 
 function Get-ConfigDumpJsonStringField {
@@ -393,16 +417,23 @@ function Get-ConfigDumpXmlTagRegex {
     return [regex]::new($pattern.Trim(), [System.Text.RegularExpressions.RegexOptions]::Compiled)
 }
 
-function Remove-ConfigDumpScopedPropertyElements {
+function Test-ConfigDumpLookupNameHit {
     param(
         [AllowEmptyString()][string] $XmlText,
-        [Parameter(Mandatory = $true)] $Rules,
-        [Parameter(Mandatory = $true)][regex] $TagRegex
+        $Lookup
     )
-    if ([string]::IsNullOrEmpty($XmlText) -or $null -eq $Rules) { return $XmlText }
-    $lookup = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::Ordinal)
-    $anyName = $false
+    if ($null -eq $Lookup -or $Lookup.Count -eq 0 -or [string]::IsNullOrEmpty($XmlText)) { return $false }
     $cmp = [System.StringComparison]::Ordinal
+    foreach ($name in $Lookup.Keys) {
+        if ($XmlText.IndexOf([string]$name, 0, $cmp) -ge 0) { return $true }
+    }
+    return $false
+}
+
+# Словарь правил плана: не пересобирать его на каждый файл.
+function New-ConfigDumpScopeRuleLookup {
+    param($Rules)
+    $lookup = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::Ordinal)
     foreach ($rule in @($Rules)) {
         if ($null -eq $rule) { continue }
         $name = [string]$rule.Name
@@ -413,10 +444,41 @@ function Remove-ConfigDumpScopedPropertyElements {
             $lookup[$name] = New-Object System.Collections.Generic.List[object]
         }
         [void]$lookup[$name].Add($rule)
-        if ($XmlText.IndexOf($name, 0, $cmp) -ge 0) { $anyName = $true }
     }
-    if ($lookup.Count -eq 0 -or -not $anyName) { return $XmlText }
+    return ,$lookup
+}
 
+# Плоский список (имя, родитель, владелец) для раннего выхода без вызова на каждое правило.
+function New-ConfigDumpStripProbeList {
+    param($Lookup)
+    $probes = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $Lookup) {
+        foreach ($name in $Lookup.Keys) {
+            foreach ($rule in $Lookup[[string]$name]) {
+                $probe = New-Object string[] 3
+                $probe[0] = [string]$name
+                $probe[1] = [string]$rule.ParentLocalName
+                $probe[2] = [string]$rule.OwnerLocalName
+                [void]$probes.Add($probe)
+            }
+        }
+    }
+    return ,$probes
+}
+
+function Remove-ConfigDumpScopedElements {
+    param(
+        [AllowEmptyString()][string] $XmlText,
+        $PropertyLookup,
+        $MobileLookup,
+        [Parameter(Mandatory = $true)][regex] $TagRegex
+    )
+    if ([string]::IsNullOrEmpty($XmlText)) { return $XmlText }
+    $propActive = Test-ConfigDumpLookupNameHit -XmlText $XmlText -Lookup $PropertyLookup
+    $mobileActive = Test-ConfigDumpLookupNameHit -XmlText $XmlText -Lookup $MobileLookup
+    if (-not $propActive -and -not $mobileActive) { return $XmlText }
+
+    $cmp = [System.StringComparison]::Ordinal
     $stack = New-Object System.Collections.Generic.List[object]
     $spans = New-Object System.Collections.Generic.List[object]
     $i = 0
@@ -438,6 +500,25 @@ function Remove-ConfigDumpScopedPropertyElements {
             if ($stack.Count -gt 0 -and [string]::Equals([string]$stack[$stack.Count - 1][0], $local, $cmp)) {
                 $frame = $stack[$stack.Count - 1]
                 $stack.RemoveAt($stack.Count - 1)
+                if ($mobileActive -and $stack.Count -gt 0 -and [string]::Equals($local, [string]$stack[$stack.Count - 1][0], $cmp)) {
+                    $openEnd = [int]$frame[3]
+                    if ($m.Index -ge $openEnd) {
+                        $inner = $XmlText.Substring($openEnd, $m.Index - $openEnd)
+                        if (-not $inner.Contains('<')) {
+                            $key = $inner.Trim()
+                            if (-not [string]::IsNullOrEmpty($key) -and (Test-ConfigDumpScopedPropertyRule -LocalName $key -Stack $stack -RulesByName $MobileLookup)) {
+                                $parentIndex = $stack.Count - 1
+                                $parent = $stack[$parentIndex]
+                                $updated = New-Object object[] 4
+                                $updated[0] = $parent[0]
+                                $updated[1] = $parent[1]
+                                $updated[2] = $true
+                                $updated[3] = $parent[3]
+                                $stack[$parentIndex] = $updated
+                            }
+                        }
+                    }
+                }
                 if ($frame[2]) {
                     $pair = New-Object int[] 2
                     $pair[0] = (Get-ConfigDumpExpandedElementStart -Text $XmlText -Start ([int]$frame[1]))
@@ -448,7 +529,10 @@ function Remove-ConfigDumpScopedPropertyElements {
             $i = $end
             continue
         }
-        $remove = Test-ConfigDumpScopedPropertyRule -LocalName $local -Stack $stack -RulesByName $lookup
+        $remove = $false
+        if ($propActive) {
+            $remove = Test-ConfigDumpScopedPropertyRule -LocalName $local -Stack $stack -RulesByName $PropertyLookup
+        }
         if ($isSelf) {
             if ($remove) {
                 $pair = New-Object int[] 2
@@ -458,10 +542,11 @@ function Remove-ConfigDumpScopedPropertyElements {
             }
         }
         else {
-            $frame = New-Object object[] 3
+            $frame = New-Object object[] 4
             $frame[0] = $local
             $frame[1] = $m.Index
             $frame[2] = [bool]$remove
+            $frame[3] = $end
             [void]$stack.Add($frame)
         }
         $i = $end
@@ -499,38 +584,6 @@ function Get-ConfigDumpFormatStripRuleList {
     return ,$list.ToArray()
 }
 
-function Test-ConfigDumpScopedPropertyMightApply {
-    param(
-        [AllowEmptyString()][string] $XmlText,
-        [Parameter(Mandatory = $true)] $Rule
-    )
-    $name = [string]$Rule.Name
-    $parent = [string]$Rule.ParentLocalName
-    $owner = [string]$Rule.OwnerLocalName
-    if ([string]::IsNullOrEmpty($name) -or [string]::IsNullOrEmpty($parent)) { return $false }
-    if ((Test-ConfigDumpAmbiguousStripName -Name $name) -and [string]::IsNullOrEmpty($owner)) { return $false }
-    if ($XmlText.IndexOf($name, 0, [System.StringComparison]::Ordinal) -lt 0) { return $false }
-    if (-not (Test-ConfigDumpOpenTagPresent -XmlText $XmlText -LocalName $parent)) { return $false }
-    if (-not [string]::IsNullOrEmpty($owner) -and -not (Test-ConfigDumpOpenTagPresent -XmlText $XmlText -LocalName $owner)) {
-        return $false
-    }
-    return $true
-}
-
-function Remove-ConfigDumpMobileFunctionalityBlock {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string] $XmlText,
-        [Parameter(Mandatory = $true)][string] $FunctionalityName
-    )
-    $escaped = [regex]::Escape($FunctionalityName)
-    return [regex]::Replace(
-        $XmlText,
-        "(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?functionality>\s*<(?:[A-Za-z0-9_]+:)?functionality>\s*$escaped\s*</(?:[A-Za-z0-9_]+:)?functionality>\s*<(?:[A-Za-z0-9_]+:)?use>[^<]*</(?:[A-Za-z0-9_]+:)?use>\s*</(?:[A-Za-z0-9_]+:)?functionality>",
-        ''
-    )
-}
-
 function Get-ConfigDumpCompatibilityModeRank {
     [CmdletBinding()]
     param(
@@ -540,30 +593,6 @@ function Get-ConfigDumpCompatibilityModeRank {
     if ($Mode -match '(?i)^Version8_5_(\d+)$') { return 500 + [int]$Matches[1] }
     if ($Mode -match '(?i)^Version8_3_(\d+)$') { return [int]$Matches[1] }
     return -1
-}
-
-function Update-ConfigDumpCompatibilityModeElementIfNewer {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string] $XmlText,
-        [Parameter(Mandatory = $true)][string] $ElementLocalName,
-        [Parameter(Mandatory = $true)][string] $TargetMode
-    )
-    $escaped = [regex]::Escape($ElementLocalName)
-    $targetRank = Get-ConfigDumpCompatibilityModeRank -Mode $TargetMode
-    return [regex]::Replace(
-        $XmlText,
-        "(?s)(<$escaped>)([^<]*)(</$escaped>)",
-        {
-            param($m)
-            $cur = $m.Groups[2].Value.Trim()
-            $curRank = Get-ConfigDumpCompatibilityModeRank -Mode $cur
-            if ($curRank -gt $targetRank -and $targetRank -ge 0) {
-                return ($m.Groups[1].Value + $TargetMode + $m.Groups[3].Value)
-            }
-            return $m.Value
-        }
-    )
 }
 
 function Write-ConfigDumpFormatRepairWarning {
@@ -649,16 +678,25 @@ function Test-ConfigDumpXmlAlreadyAtFormatPlan {
     if (-not (Test-ConfigDumpXmlFormatStampsAlreadyTarget -XmlText $XmlText -TargetVersion $Plan.DumpFormatVersion)) {
         return $false
     }
+    # Все имена плана — один проход, без вызова на каждое правило.
     $cmp = [System.StringComparison]::Ordinal
-    foreach ($rule in @($Plan.PropertyStrips)) {
-        if (Test-ConfigDumpScopedPropertyMightApply -XmlText $XmlText -Rule $rule) { return $false }
-    }
-    foreach ($strip in @($Plan.MobileStrips)) {
-        $name = [string]$strip.Name
-        if ($XmlText.IndexOf($name, 0, $cmp) -lt 0) { continue }
-        $parent = [string]$strip.ParentLocalName
-        if ([string]::IsNullOrEmpty($parent)) { $parent = 'functionality' }
-        if (Test-ConfigDumpOpenTagPresent -XmlText $XmlText -LocalName $parent) { return $false }
+    $batches = New-Object object[] 2
+    $batches[0] = $Plan.PropertyStripProbes
+    $batches[1] = $Plan.MobileStripProbes
+    foreach ($probes in $batches) {
+        if ($null -eq $probes -or $probes.Count -eq 0) { continue }
+        $count = $probes.Count
+        for ($pi = 0; $pi -lt $count; $pi++) {
+            $probe = $probes[$pi]
+            $name = $probe[0]
+            if ($XmlText.IndexOf($name, 0, $cmp) -lt 0) { continue }
+            $parent = $probe[1]
+            if ([string]::IsNullOrEmpty($parent)) { continue }
+            if (-not (Test-ConfigDumpOpenTagPresent -XmlText $XmlText -LocalName $parent)) { continue }
+            $owner = $probe[2]
+            if (-not [string]::IsNullOrEmpty($owner) -and -not (Test-ConfigDumpOpenTagPresent -XmlText $XmlText -LocalName $owner)) { continue }
+            return $false
+        }
     }
     if ($XmlText.IndexOf('<ConfigurationExtensionCompatibilityMode>', 0, $cmp) -ge 0) {
         if (Test-ConfigDumpXmlCompatModeNeedsLowering -XmlText $XmlText -Regex $Plan.ExtensionCompatRegex -TargetRank $Plan.ExtensionCompatibilityModeRank) {
@@ -735,19 +773,13 @@ function Get-ConfigDumpFormatConversionPlan {
         if ([string]::IsNullOrEmpty([string]$rule.MinVersion)) { continue }
         if (Test-ConfigDumpFormatVersionAtLeast -Current $ver -Minimum ([string]$rule.MinVersion)) { continue }
         [void]$stripNames.Add([string]$rule.Name)
-        $escaped = [regex]::Escape([string]$rule.Name)
-        $blockRx = [regex]::new(
-            "(?s)\r?\n?[ \t]*<(?:[A-Za-z0-9_]+:)?functionality>\s*<(?:[A-Za-z0-9_]+:)?functionality>\s*$escaped\s*</(?:[A-Za-z0-9_]+:)?functionality>\s*<(?:[A-Za-z0-9_]+:)?use>[^<]*</(?:[A-Za-z0-9_]+:)?use>\s*</(?:[A-Za-z0-9_]+:)?functionality>",
-            $compiled
-        )
-        $parent = [string]$rule.ParentLocalName
-        if ([string]::IsNullOrEmpty($parent)) { $parent = 'functionality' }
-        [void]$mobileStrips.Add([pscustomobject]@{
-            Name            = [string]$rule.Name
-            ParentLocalName = $parent
-            BlockRegex      = $blockRx
-        })
+        [void]$mobileStrips.Add($rule)
     }
+    # @() на generic List в Windows PowerShell 5.1 кидает ArgumentException, поэтому массив.
+    $propertyLookup = New-ConfigDumpScopeRuleLookup -Rules ($propStrips.ToArray())
+    $mobileLookup = New-ConfigDumpScopeRuleLookup -Rules ($mobileStrips.ToArray())
+    $propertyProbes = New-ConfigDumpStripProbeList -Lookup $propertyLookup
+    $mobileProbes = New-ConfigDumpStripProbeList -Lookup $mobileLookup
 
     $compat = [string]$profile.CompatibilityMode
     $extCompat = [string]$profile.ConfigurationExtensionCompatibilityMode
@@ -762,15 +794,17 @@ function Get-ConfigDumpFormatConversionPlan {
     foreach ($n in $stripNames) {
         [void]$hintParts.Add([regex]::Escape([string]$n))
     }
-    if ($mobileStrips.Count -gt 0) {
+    if ($mobileLookup.Count -gt 0) {
         [void]$hintParts.Add('app:functionality')
     }
 
     $plan = [pscustomobject]@{
         DumpFormatVersion                       = $ver
         StripNames                              = $stripNames.ToArray()
-        PropertyStrips                          = $propStrips.ToArray()
-        MobileStrips                            = $mobileStrips.ToArray()
+        PropertyRulesByName                     = $propertyLookup
+        MobileRulesByName                       = $mobileLookup
+        PropertyStripProbes                     = $propertyProbes
+        MobileStripProbes                       = $mobileProbes
         TagRegex                                = (Get-ConfigDumpXmlTagRegex)
         CompatibilityMode                       = $compat
         ConfigurationExtensionCompatibilityMode = $extCompat
@@ -798,13 +832,8 @@ function Convert-ConfigDumpXmlToFormatVersion {
         return $XmlText
     }
 
-    $text = Remove-ConfigDumpScopedPropertyElements -XmlText $XmlText -Rules $plan.PropertyStrips -TagRegex $plan.TagRegex
+    $text = Remove-ConfigDumpScopedElements -XmlText $XmlText -PropertyLookup $plan.PropertyRulesByName -MobileLookup $plan.MobileRulesByName -TagRegex $plan.TagRegex
     $cmp = [System.StringComparison]::Ordinal
-    foreach ($strip in @($plan.MobileStrips)) {
-        if ($null -eq $strip) { continue }
-        if ($text.IndexOf([string]$strip.Name, 0, $cmp) -lt 0) { continue }
-        $text = $strip.BlockRegex.Replace($text, '')
-    }
     $text = Invoke-ConfigDumpCompatibilityModeReplace -XmlText $text -ElementNeedle '<ConfigurationExtensionCompatibilityMode>' -Regex $plan.ExtensionCompatRegex -TargetMode $plan.ConfigurationExtensionCompatibilityMode -TargetRank $plan.ExtensionCompatibilityModeRank
     $text = Invoke-ConfigDumpCompatibilityModeReplace -XmlText $text -ElementNeedle '<CompatibilityMode>' -Regex $plan.CompatRegex -TargetMode $plan.CompatibilityMode -TargetRank $plan.CompatibilityModeRank
     if ($text.IndexOf('version="', 0, $cmp) -ge 0) {

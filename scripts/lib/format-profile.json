@@ -1,5 +1,5 @@
 {
-  "generatorVersion": 3,
+  "generatorVersion": 4,
   "generatedAt": "2026-12-11",
   "supportedVersions": [
     "2.13",
@@ -52,6 +52,11 @@
     "Version85InterfaceMigrationMode": "2.21",
     "DynamicDataRestructuringUseMode": "2.22"
   },
+  "ambiguousPropertyNames": [
+    "Caption",
+    "ShortCaption",
+    "ClientApplicationTheme"
+  ],
   "propertyStripRules": [
     {
       "name": "UseOneCommand",
@@ -245,49 +250,57 @@
       "name": "Videoconferences",
       "minVersion": "2.15",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "DocumentScanning",
       "minVersion": "2.16",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "NFC",
       "minVersion": "2.16",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "AllIncomingShareRequestsTypesProcessing",
       "minVersion": "2.17",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "Geofences",
       "minVersion": "2.17",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "IncomingShareRequests",
       "minVersion": "2.17",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "SpeechToText",
       "minVersion": "2.17",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     },
     {
       "name": "TextToSpeech",
       "minVersion": "2.18",
       "role": "mobileFunctionality",
-      "parentLocalName": "functionality"
+      "parentLocalName": "functionality",
+      "ownerLocalName": "UsedMobileApplicationFunctionalities"
     }
   ],
   "mobileBaseList": [

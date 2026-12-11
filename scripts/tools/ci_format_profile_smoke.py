@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import json
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ TOOLS = Path(__file__).resolve().parent
 PY_LIB = REPO / "scripts" / "lib" / "python"
 PS_LIB = REPO / "scripts" / "lib" / "powershell"
 GOLDEN = REPO / "testdata" / "golden" / "format"
+ALLOWLIST = REPO / "scripts" / "lib" / "format-profile-allowlist.json"
 DEFAULTS_PS1 = PS_LIB / "ConfigDump.Defaults.ps1"
 FORMAT_PROFILE_PS1 = PS_LIB / "ConfigDump.FormatProfile.ps1"
 
@@ -259,8 +261,21 @@ def _assert_metadata_version(xml_text: str, version: str) -> None:
         raise AssertionError(f"MetaDataObject/@version must become {version}")
 
 
+def _allowlist() -> dict:
+    data = json.loads(ALLOWLIST.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise AssertionError("format-profile-allowlist.json must be an object")
+    return data
+
+
 def _assert_strip_rules_scoped(profile: dict) -> None:
     """propertyMinVersion остаётся картой гейтов; strip идёт только по правилам с родителем."""
+    allow = _allowlist()
+    ambiguous = allow.get("ambiguousPropertyNames")
+    if profile.get("ambiguousPropertyNames") != ambiguous:
+        raise AssertionError("ambiguousPropertyNames must be copied from the allowlist into the profile")
+    if not isinstance(ambiguous, list) or not all(isinstance(name, str) and name for name in ambiguous):
+        raise AssertionError("ambiguousPropertyNames must be a list of non-empty strings")
     rules = profile.get("propertyStripRules")
     if not isinstance(rules, list) or not rules:
         raise AssertionError("propertyStripRules must be a non-empty list")
@@ -296,7 +311,7 @@ def _assert_strip_rules_scoped(profile: dict) -> None:
         raise AssertionError(
             f"strip rules must cover propertyMinVersion exactly; missing={missing} extra={extra}"
         )
-    for amb in ("Caption", "ShortCaption", "ClientApplicationTheme"):
+    for amb in ambiguous:
         amb_rules = by_name.get(amb) or []
         if not amb_rules or any(not rule.get("ownerLocalName") for rule in amb_rules):
             raise AssertionError(f"{amb} must not be stripped without ownerLocalName")
@@ -318,14 +333,23 @@ def _assert_strip_rules_scoped(profile: dict) -> None:
     mobile_versions = profile.get("mobileFunctionalityMinVersion")
     if not isinstance(mobile_versions, dict):
         raise AssertionError("mobileFunctionalityMinVersion must stay a name→version map")
+    scope = allow.get("mobileStripScope")
+    if not isinstance(scope, dict):
+        raise AssertionError("mobileStripScope must be an object in the allowlist")
+    mobile_parent = scope.get("parentLocalName")
+    mobile_owner = scope.get("ownerLocalName")
+    if not isinstance(mobile_parent, str) or not mobile_parent:
+        raise AssertionError("mobileStripScope.parentLocalName is required")
+    if not isinstance(mobile_owner, str) or not mobile_owner:
+        raise AssertionError("mobileStripScope.ownerLocalName is required")
     mobile_names: list[str] = []
     for rule in mobile:
         if not isinstance(rule, dict):
             raise AssertionError("mobileStripRules entries must be objects")
-        if rule.get("role") != "mobileFunctionality" or rule.get("parentLocalName") != "functionality":
+        if rule.get("role") != "mobileFunctionality":
             raise AssertionError(f"mobile rule must be functionality-scoped: {rule}")
-        if not rule.get("parentLocalName"):
-            raise AssertionError("mobile strip rule missing parentLocalName")
+        if rule.get("parentLocalName") != mobile_parent or rule.get("ownerLocalName") != mobile_owner:
+            raise AssertionError(f"mobile rule must use mobileStripScope: {rule}")
         if rule.get("minVersion") != mobile_versions.get(rule.get("name")):
             raise AssertionError("mobile strip minVersion disagrees with mobileFunctionalityMinVersion")
         mobile_names.append(str(rule.get("name")))
@@ -342,11 +366,13 @@ _SCOPED_HOMONYM_XML = """<?xml version="1.0" encoding="UTF-8"?>
 			<Caption>CFG_CAPTION</Caption>
 			<ShortCaption>CFG_SHORT</ShortCaption>
 			<ClientApplicationTheme>CFG_THEME</ClientApplicationTheme>
+		</Properties>
+		<UsedMobileApplicationFunctionalities>
 			<app:functionality>
 				<app:functionality>SpeechToText</app:functionality>
 				<app:use>false</app:use>
 			</app:functionality>
-		</Properties>
+		</UsedMobileApplicationFunctionalities>
 	</Configuration>
 	<Catalog uuid="22222222-2222-2222-2222-222222222222">
 		<Properties>
@@ -369,6 +395,15 @@ _SCOPED_HOMONYM_XML = """<?xml version="1.0" encoding="UTF-8"?>
 		<TypeReductionMode>KEEP_TRM</TypeReductionMode>
 		<UseOneCommand>true</UseOneCommand>
 	</Chart>
+	<!-- MOBILE_IN_COMMENT <app:functionality><app:functionality>SpeechToText</app:functionality><app:use>false</app:use></app:functionality> -->
+	<![CDATA[MOBILE_IN_CDATA SpeechToText]]>
+	<?pi MOBILE_IN_PI SpeechToText?>
+	<Other>
+		<app:functionality>
+			<app:functionality>SpeechToText</app:functionality>
+			<app:use>KEEP_OUTSIDE_MOBILE</app:use>
+		</app:functionality>
+	</Other>
 	<Note>
 		<SpeechToText>KEEP_STT</SpeechToText>
 	</Note>
@@ -399,7 +434,6 @@ def _assert_scoped_homonym_downgrade(converted: str) -> None:
         "<UseOneCommand>false</UseOneCommand>",
         "<TypeReductionMode>TransformValues</TypeReductionMode>",
         "xr:TypeReductionMode",
-        "<app:functionality>SpeechToText</app:functionality>",
     ):
         if gone in converted:
             raise AssertionError(f"scoped strip must remove {gone}")
@@ -413,9 +447,21 @@ def _assert_scoped_homonym_downgrade(converted: str) -> None:
         "<SpeechToText>KEEP_STT</SpeechToText>",
         "<Name>Конфигурация</Name>",
         "<Name>Товары</Name>",
+        "MOBILE_IN_COMMENT",
+        "MOBILE_IN_CDATA",
+        "MOBILE_IN_PI",
+        "KEEP_OUTSIDE_MOBILE",
     ):
         if kept not in converted:
             raise AssertionError(f"homonym or unrelated node must remain: {kept}")
+    start = converted.find("<UsedMobileApplicationFunctionalities>")
+    end = converted.find("</UsedMobileApplicationFunctionalities>")
+    if start < 0 or end < start:
+        raise AssertionError("UsedMobileApplicationFunctionalities must stay")
+    if "SpeechToText" in converted[start:end]:
+        raise AssertionError(
+            "mobile functionality inside UsedMobileApplicationFunctionalities must be stripped"
+        )
     if converted.count("<TypeReductionMode>") != 1:
         raise AssertionError("only the TypeReductionMode homonym outside Properties/StandardAttribute must remain")
 
@@ -566,6 +612,10 @@ def _smoke_ps_python_convert_contract(profile: dict, sub_220: str) -> None:
         )
     if "SpeechToText" in cfg_213:
         raise AssertionError("SpeechToText must be stripped for target 2.13")
+    if "Videoconferences" in cfg_213:
+        raise AssertionError("Videoconferences must be stripped for target 2.13")
+    if "<app:functionality>Biometrics</app:functionality>" not in cfg_213:
+        raise AssertionError("base mobile functionality Biometrics must stay for target 2.13")
     if "<DatabaseTablespacesUseMode>" in cfg_213:
         raise AssertionError("DatabaseTablespacesUseMode must be stripped for target 2.13")
     if "DefaultReportAppearanceTemplate" in cfg_213:
@@ -669,10 +719,130 @@ def _smoke_detect_and_convert() -> None:
     _smoke_ps_python_convert_contract(profile, sub_220)
 
 
+_PS_GUARD_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+. '__DEFAULTS__'
+if (-not (Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion '2.20' -PropertyName 'NoSuchProperty')) {
+    throw 'unknown property must stay allowed when propertyMinVersion is non-empty'
+}
+$versions = @('2.4','2.5','2.6','2.7','2.8','2.9','2.9.1','2.10','2.11','2.12','2.21','2.3','3.0')
+foreach ($v in $versions) {
+    $m = Get-ConfigDumpCompatibilityModeForFormatVersion -DumpFormatVersion $v
+    Write-Output ("COMPAT`t{0}`t{1}" -f $v, $m)
+}
+function Assert-MapThrows([scriptblock]$Body, [string]$Needle) {
+    $threw = $false
+    try { & $Body | Out-Null } catch {
+        $threw = $true
+        $msg = [string]$_.Exception.Message
+        if ($msg -notlike ('*' + $Needle + '*')) {
+            throw ("throw message must mention {0}: {1}" -f $Needle, $msg)
+        }
+    }
+    if (-not $threw) { throw ("expected throw mentioning " + $Needle) }
+}
+$saved = $script:ConfigDumpFormatProfileData
+try {
+    $script:ConfigDumpFormatProfileData = [pscustomobject]@{
+        propertyMinVersion = [pscustomobject]@{}
+        mobileFunctionalityMinVersion = [pscustomobject]@{ SpeechToText = '2.17' }
+    }
+    Assert-MapThrows { Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion '2.20' -PropertyName 'NoSuch' } 'propertyMinVersion'
+    $script:ConfigDumpFormatProfileData = [pscustomobject]@{
+        mobileFunctionalityMinVersion = [pscustomobject]@{ SpeechToText = '2.17' }
+    }
+    Assert-MapThrows { Test-ConfigDumpFormatAllowsProperty -DumpFormatVersion '2.13' -PropertyName 'UseOneCommand' } 'propertyMinVersion'
+    $script:ConfigDumpFormatProfileData = [pscustomobject]@{
+        propertyMinVersion = [pscustomobject]@{ UseOneCommand = '2.14' }
+        mobileFunctionalityMinVersion = [pscustomobject]@{}
+    }
+    Assert-MapThrows { Test-ConfigDumpFormatAllowsMobileFunctionality -DumpFormatVersion '2.20' -FunctionalityName 'NoSuch' } 'mobileFunctionalityMinVersion'
+} finally {
+    $script:ConfigDumpFormatProfileData = $saved
+}
+Write-Output 'GUARDS_OK'
+"""
+
+
+def _assert_python_empty_property_map() -> None:
+    import configdump.layout as layout
+
+    raw = json.loads((REPO / "scripts" / "lib" / "format-profile.json").read_text(encoding="utf-8"))
+    raw["propertyMinVersion"] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "format-profile.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        old = layout.FORMAT_PROFILE_PATH
+        try:
+            layout.FORMAT_PROFILE_PATH = path
+            layout.load_format_profile.cache_clear()
+            try:
+                layout.format_allows_property("2.20", "Anything")
+            except ValueError as exc:
+                if "propertyMinVersion" not in str(exc):
+                    raise AssertionError(
+                        f"empty map error must name propertyMinVersion: {exc}"
+                    ) from exc
+            else:
+                raise AssertionError("empty propertyMinVersion must throw")
+        finally:
+            layout.FORMAT_PROFILE_PATH = old
+            layout.load_format_profile.cache_clear()
+
+
+def _smoke_ps_guards() -> None:
+    """Пустые карты гейтов и CompatibilityMode вне реестра: PS и Python совпадают."""
+    from configdump.layout import compatibility_modes_for_format
+
+    _assert_python_empty_property_map()
+    ps_exe = _resolve_powershell()
+    script = _PS_GUARD_SCRIPT.replace("__DEFAULTS__", _ps_single_quoted(str(DEFAULTS_PS1)))
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    proc = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ],
+        cwd=str(REPO),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = _decode_ps_stream(proc.stderr).strip()
+        out = _decode_ps_stream(proc.stdout).strip()
+        detail = (err or out or "no output")[:2000]
+        raise AssertionError(f"{ps_exe} format guards failed (exit {proc.returncode}): {detail}")
+    text = _decode_ps_stream(proc.stdout)
+    if "GUARDS_OK" not in text:
+        raise AssertionError(f"PowerShell guards did not finish: {text[:1000]}")
+    compared = 0
+    for line in text.splitlines():
+        if not line.startswith("COMPAT\t"):
+            continue
+        _tag, ver, mode = line.split("\t")
+        pair = compatibility_modes_for_format(ver)
+        if pair != (mode, mode):
+            raise AssertionError(
+                f"compatibility_modes_for_format({ver}) {pair} != PowerShell {mode}"
+            )
+        compared += 1
+    if compared != 13:
+        raise AssertionError(f"expected 13 compatibility versions from PowerShell, got {compared}")
+    print(f"smoke compat outside registry + empty maps: OK ({compared} versions)")
+
+
 def main() -> int:
     _run_extract_check()
     _ensure_import_path()
     _smoke_detect_and_convert()
+    _smoke_ps_guards()
     print("ci_format_profile_smoke: PASS")
     return 0
 

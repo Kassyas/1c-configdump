@@ -16,12 +16,10 @@ GOLDEN_ROOT = REPO_ROOT / "testdata" / "golden" / "format"
 ALLOWLIST_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile-allowlist.json"
 OUT_PATH = REPO_ROOT / "scripts" / "lib" / "format-profile.json"
 
-GENERATOR_VERSION = 3
+GENERATOR_VERSION = 4
 # Формат 2.N на линейке 8.3 → платформа 8.3.(N+7): 2.13→20 … 2.20→27.
 _PLATFORM_MINOR_OFFSET = 7
 
-# Неуникальные local-name. Правило без ownerLocalName запрещено (то же множество в layout.py и FormatProfile.ps1).
-_AMBIGUOUS_PROPERTY_NAMES = frozenset({"Caption", "ShortCaption", "ClientApplicationTheme"})
 _CONFIGURATION_SCOPE = ("configurationProperty", "Properties", "Configuration")
 
 # Always-present Configuration property local names (not version gates).
@@ -84,6 +82,51 @@ _CONFIG_BASELINE_SKIP = {
 }
 
 _LOCAL = re.compile(r"}?([A-Za-z_][A-Za-z0-9_]*)$")
+
+
+def _string_list(allow: dict, key: str, *, non_empty: bool) -> list[str]:
+    """Список строк из allowlist. Единственный источник имён, которые нельзя дублировать в коде."""
+    raw = allow.get(key)
+    if not isinstance(raw, list):
+        raise SystemExit(
+            f"format-profile-allowlist.json: {key} must be a list of strings"
+        )
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise SystemExit(
+                f"format-profile-allowlist.json: {key} entries must be non-empty strings"
+            )
+        name = item.strip()
+        if name in seen:
+            raise SystemExit(
+                f"format-profile-allowlist.json: duplicate {key} entry {name}"
+            )
+        seen.add(name)
+        names.append(name)
+    if non_empty and not names:
+        raise SystemExit(f"format-profile-allowlist.json: {key} must not be empty")
+    return names
+
+
+def _mobile_strip_scope(allow: dict) -> tuple[str, str]:
+    spec = allow.get("mobileStripScope")
+    if not isinstance(spec, dict):
+        raise SystemExit(
+            "format-profile-allowlist.json: mobileStripScope must be an object"
+        )
+    parent = spec.get("parentLocalName")
+    owner = spec.get("ownerLocalName")
+    if not isinstance(parent, str) or not parent.strip():
+        raise SystemExit(
+            "format-profile-allowlist.json: mobileStripScope.parentLocalName is required"
+        )
+    if not isinstance(owner, str) or not owner.strip():
+        raise SystemExit(
+            "format-profile-allowlist.json: mobileStripScope.ownerLocalName is required"
+        )
+    return parent.strip(), owner.strip()
 
 
 def _local(tag: str) -> str:
@@ -326,6 +369,7 @@ def _build_property_strip_rules(
     property_min: dict[str, str],
     discovered: dict[str, set[tuple[str, str, str]]],
     allow: dict,
+    ambiguous: frozenset[str],
 ) -> list[dict]:
     explicit: dict[str, set[tuple[str, str, str]]] = {}
     for name, spec in allow.get("propertyScope", {}).items():
@@ -349,7 +393,7 @@ def _build_property_strip_rules(
         for role, parent, owner in got:
             if not parent:
                 raise SystemExit(f"property {name}: empty parentLocalName")
-            if name in _AMBIGUOUS_PROPERTY_NAMES and not owner:
+            if name in ambiguous and not owner:
                 raise SystemExit(
                     f"{name} is not unique in a dump; strip rule must set ownerLocalName "
                     "(refusing a flat global strip)"
@@ -376,13 +420,16 @@ def _build_property_strip_rules(
     return rules
 
 
-def _build_mobile_strip_rules(mobile_min: dict[str, str]) -> list[dict]:
+def _build_mobile_strip_rules(
+    mobile_min: dict[str, str], parent: str, owner: str
+) -> list[dict]:
     return [
         {
             "name": name,
             "minVersion": mobile_min[name],
             "role": "mobileFunctionality",
-            "parentLocalName": "functionality",
+            "parentLocalName": parent,
+            "ownerLocalName": owner,
         }
         for name in mobile_min
     ]
@@ -390,6 +437,8 @@ def _build_mobile_strip_rules(mobile_min: dict[str, str]) -> list[dict]:
 
 def extract() -> dict:
     allow = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
+    ambiguous_names = _string_list(allow, "ambiguousPropertyNames", non_empty=True)
+    mobile_parent, mobile_owner = _mobile_strip_scope(allow)
     versions = _supported_versions(allow)
     tracked_tags = _tracked_object_tags(allow)
     _assert_golden_versions(versions)
@@ -454,14 +503,18 @@ def extract() -> dict:
     for k, v in allow.get("manualPropertyMinVersion", {}).items():
         property_min[k] = v
     property_min = dict(sorted(property_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
-    property_strip_rules = _build_property_strip_rules(property_min, scopes, allow)
+    property_strip_rules = _build_property_strip_rules(
+        property_min, scopes, allow, frozenset(ambiguous_names)
+    )
 
     base_set = set(mobile_base)
     mobile_min = {
         k: v for k, v in mobile_first.items() if k not in base_set
     }
     mobile_min = dict(sorted(mobile_min.items(), key=lambda kv: (_parse_ver(kv[1]), kv[0])))
-    mobile_strip_rules = _build_mobile_strip_rules(mobile_min)
+    mobile_strip_rules = _build_mobile_strip_rules(
+        mobile_min, mobile_parent, mobile_owner
+    )
 
     origin = REPO_ROOT / "testdata" / "golden" / "ORIGIN.md"
     origin_commit = ""
@@ -478,6 +531,7 @@ def extract() -> dict:
         "supportedRange": {"min": versions[0], "max": versions[-1]},
         "platformMinorByFormat": _platform_minor_by_format(versions),
         "propertyMinVersion": property_min,
+        "ambiguousPropertyNames": ambiguous_names,
         "propertyStripRules": property_strip_rules,
         "mobileFunctionalityMinVersion": mobile_min,
         "mobileStripRules": mobile_strip_rules,
