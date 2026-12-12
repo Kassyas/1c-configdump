@@ -35,3 +35,14 @@ Desktop.ini
 *.log
 sync-manifest.json
 ConfigDumpInfo.xml
+
+# Внутренние документы — только локально, не в public remote
+# Публично в docs/ допустимы лишь пользовательские/контрактные описания (например format-profile-sources.md).
+# ТЗ, планы, черновики, ревью-заметки — в docs/internal/ или по маскам ниже.
+/docs/internal/
+/docs/tz-*.md
+/docs/tz-*/
+/docs/plan-*.md
+/docs/*-draft*.md
+/docs/*-wip*.md
+/docs/*-internal*.md
