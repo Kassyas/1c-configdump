@@ -42,6 +42,7 @@ function Get-ConfigDumpSyncParameterSet {
     $list.Add((New-ConfigDumpUiParam -Name 'DepsGitFallback' -Kind 'switch' -Title 'Добор из git после заглушек' -Description 'Если ссылка всё ещё висячая у «заглушиваемого» типа — скопировать объект из git. Пишет pull-deps-git-fallback.log.')) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'NoStripFormCommands' -Kind 'switch' -Title 'Не чистить команды форм' -Description 'Не удалять узлы Command в формах, которые не входили в список изменений.')) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'NoSyncManifest' -Kind 'switch' -Title 'Без sync-manifest.json' -Description 'Не вести манифест и не обновлять объекты при пустом diff (manifest refresh).')) | Out-Null
+    $list.Add((New-ConfigDumpUiParam -Name 'NoClear' -Kind 'switch' -Title 'Не очищать каталог назначения' -Description 'Не удалять корни выгрузки перед сборкой фрагмента. По умолчанию очищаются, иначе остаются объекты прошлых прогонов.')) | Out-Null
     return @($list.ToArray())
 }
 
@@ -57,6 +58,7 @@ function Get-ConfigDumpLoadParameterSet {
     $list.Add((New-ConfigDumpUiParam -Name 'ExtensionName' -Kind 'string' -Title 'Имя расширения (-Extension)' -Description 'Имя для ключа конфигуратора. Пусто — Properties/Name из Configuration.xml расширения.' -AllowEmpty)) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'UpdateDatabaseCfg' -Kind 'switch' -Title 'Обновить конфигурацию БД' -Description 'После успешной загрузки выполнить /UpdateDBCfg (и для расширения, если оно загружалось).')) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'DumpCfgUniqueName' -Kind 'switch' -Title 'Уникальные имена .cf/.cfe' -Description 'Суффикс даты-времени, чтобы не перезаписывать занятый файл выгрузки.')) | Out-Null
+    $list.Add((New-ConfigDumpUiParam -Name 'ConvertDumpFormat' -Kind 'switch' -Title 'Конвертировать формат XML (эксперимент)' -Description 'Экспериментальная функция, по умолчанию выключена. Привести выгрузку к формату платформы из PathTo1C. Без флажка грузится свой формат, convert не запускается. То же — настройка ConvertDumpFormat=false.' -SettingKey 'ConvertDumpFormat')) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'NormalizeFirst' -Kind 'switch' -Title 'Сначала нормализация' -Description 'Перед загрузкой вызвать Normalize-ConfigurationDump для SourceDir (бессмысленно с архивом).')) | Out-Null
     $list.Add((New-ConfigDumpUiParam -Name 'Visible' -Kind 'switch' -Title 'Показать окно конфигуратора' -Description 'Передать /Visible (иначе пакетный режим без окна).')) | Out-Null
     if ($Full) {
@@ -76,7 +78,7 @@ function Get-ConfigDumpLoadParameterSet {
         $list.Add((New-ConfigDumpUiParam -Name 'ReferenceConfigurationRoot' -Kind 'pathDir' -Title 'Эталон полной выгрузки' -Description 'Для заглушек Document/Catalog (табличные части, реквизиты). Пусто — каталог репозитория.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'MainConfigurationReferenceRoot' -Kind 'pathDir' -Title 'Эталон основной КФ' -Description 'Для расширения: объединение ChildObjects и второй эталон. Пусто — соседний MainConfigRootName.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'SkipDependencyChecks' -Kind 'switch' -Title 'Без проверки зависимостей' -Description 'Не выполнять Python check-dependencies и автозаглушки перед конфигуратором.')) | Out-Null
-        $list.Add((New-ConfigDumpUiParam -Name 'SkipFormatRepair' -Kind 'switch' -Title 'Не приводить формат XML' -Description 'Не выполнять repair формата (штамп version, свойства, mobile, CompatibilityMode) перед загрузкой. При частичной загрузке без этого ключа чинятся только -Files / -ListFile.')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'SkipFormatRepair' -Kind 'switch' -Title 'Не конвертировать формат' -Description 'Отменяет экспериментальный -ConvertDumpFormat целиком: и обход дерева, и приведение копий из эталона. Без -ConvertDumpFormat конвертация и так не выполняется.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'NoAutoDependencyStubs' -Kind 'switch' -Title 'Без автозаглушек' -Description 'Только строгая проверка зависимостей, без Normalize -EnsureDependencyStubs при пропусках.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'ValidateMetadataRefs' -Kind 'switch' -Title 'ValidateMetadataRefs (устарело)' -Description 'Сохранён для совместимости командной строки, на поведение не влияет.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'EnsureDependenciesIfMissing' -Kind 'switch' -Title 'EnsureDependenciesIfMissing (устарело)' -Description 'Сохранён для совместимости, на поведение не влияет (заглушки и так по умолчанию).')) | Out-Null
@@ -98,7 +100,7 @@ function Get-ConfigDumpNormalizeParameterSet {
         $list.Add((New-ConfigDumpUiParam -Name 'CompatibilityMode' -Kind 'string' -Title 'Режим совместимости' -Description 'Значение Properties CompatibilityMode; пусто — из целевой платформы / формата.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'SkipMove' -Kind 'switch' -Title 'Не переносить файлы' -Description 'Только записать Configuration.xml по текущему расположению объектов.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'EnsureDependencyStubs' -Kind 'switch' -Title 'Синтетические заглушки' -Description 'Создать минимальные *.xml для ссылок cfg:* / xr:Ref, которых нет в выгрузке (каскад раундов).')) | Out-Null
-        $list.Add((New-ConfigDumpUiParam -Name 'DependencyStubsOnly' -Kind 'switch' -Title 'Только заглушки' -Description 'Заглушки без переноса объектов и без перезаписи Configuration.xml. Так вызывает синхронизация (pull-deps).')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'DependencyStubsOnly' -Kind 'switch' -Title 'Только заглушки' -Description 'Заглушки без переноса объектов. ChildObjects в Configuration.xml пересобирается по файлам на диске; Properties и uuid корня не меняются. Так вызывает синхронизация (pull-deps).')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'RepairDocumentRegisterRecordsOnly' -Kind 'switch' -Title 'Только движения документов' -Description 'Восстановить RegisterRecords в Document.xml по эталону (регистры, уже есть во фрагменте).')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'RepairExtensionFormsOnly' -Kind 'switch' -Title 'Только формы расширения' -Description 'Починить Form.xml расширения для загрузки из файлов (команды, стили) и выйти.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'AsConfigurationExtension' -Kind 'switch' -Title 'Как расширение' -Description 'Записать в корень ObjectBelonging / ConfigurationExtensionPurpose / KeepMapping. Для папки ExtensionRootName включается само.')) | Out-Null
@@ -110,6 +112,8 @@ function Get-ConfigDumpNormalizeParameterSet {
         $list.Add((New-ConfigDumpUiParam -Name 'ReferenceConfigurationRoot' -Kind 'pathDir' -Title 'Эталон' -Description 'Полная выгрузка для табличных частей и реквизитов заглушек.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'MainConfigurationReferenceRoot' -Kind 'pathDir' -Title 'Эталон основной КФ' -Description 'Второй эталон для расширения.' -AllowEmpty)) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'DependencyStubCascadeMaxRounds' -Kind 'int' -Title 'Раундов каскада' -Description 'Сколько проходов заглушек (1–20, по умолчанию 3).')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'DumpFormatVersion' -Kind 'string' -Title 'Версия формата XML' -Description 'MetaDataObject/@version для генерации. Пусто — из PathTo1C, иначе из штампов файлов, иначе значение по умолчанию.')) | Out-Null
+        $list.Add((New-ConfigDumpUiParam -Name 'PathTo1C' -Kind 'pathFile' -Title '1cv8.exe' -Description 'Если версия формата пуста, формат берётся из релиза платформы в этом пути.')) | Out-Null
         $list.Add((New-ConfigDumpUiParam -Name 'PythonPath' -Kind 'string' -Title 'Python сканера заглушек' -Description 'Для stub_dependency_scan.py.')) | Out-Null
     }
     return @($list.ToArray())
@@ -118,11 +122,11 @@ function Get-ConfigDumpNormalizeParameterSet {
 function Get-ConfigDumpCommandCatalog {
     [CmdletBinding()]
     param()
-    $syncSwitches = @('NoPullDeps', 'DepsGitFallback', 'NoStripFormCommands', 'NoSyncManifest')
+    $syncSwitches = @('NoPullDeps', 'DepsGitFallback', 'NoStripFormCommands', 'NoSyncManifest', 'NoClear')
     $loadSwitches = @(
         'AllExtensions', 'UpdateConfigDumpInfo', 'NoCheck', 'KeepParentConfigurations', 'KeepConfigDumpInfo',
         'Visible', 'NormalizeFirst', 'EnsureDependencyStubs', 'UpdateDatabaseCfg', 'ValidateMetadataRefs',
-        'SkipDependencyChecks', 'SkipFormatRepair', 'NoAutoDependencyStubs', 'EnsureDependenciesIfMissing', 'DumpCfgUniqueName',
+        'SkipDependencyChecks', 'ConvertDumpFormat', 'SkipFormatRepair', 'NoAutoDependencyStubs', 'EnsureDependenciesIfMissing', 'DumpCfgUniqueName',
         'NoSessionLog', 'NoAutoExtension'
     )
     $normSwitches = @(
@@ -221,7 +225,7 @@ function Get-ConfigDumpCommandCatalog {
             IsPrimary       = $false
             Group           = 'Нормализация'
             Title           = 'Только заглушки зависимостей'
-            Description     = 'Ключ -DependencyStubsOnly: создать недостающие синтетические объекты и выйти, без переноса и без перезаписи Configuration.xml. Так делает синхронизация на этапе pull-deps.'
+            Description     = 'Ключ -DependencyStubsOnly: создать недостающие синтетические объекты и выйти, без переноса. ChildObjects пересобирается по файлам на диске; Properties и uuid корня не меняются. Так делает синхронизация на этапе pull-deps.'
             ScriptName      = 'Normalize-ConfigurationDump.ps1'
             SwitchNames     = $normSwitches
             Locked          = @{ DependencyStubsOnly = $true }

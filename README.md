@@ -83,9 +83,7 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 Профиль формата (эталон пустых/голых выгрузок платформы): набор свойств `Configuration.xml`, значения совместимости, `TypeReductionMode` / `LineNumberLength`, состав `UsedMobileApplicationFunctionalities`. Источники истины и обновление артефакта: [docs/format-profile-sources.md](docs/format-profile-sources.md) (`testdata/golden` → `scripts/lib/format-profile.json`; XSD в `third_party/xsd` для доп. валидации).
 
-При `Load-ConfigurationFromFiles` целевой формат берётся из релиза в `-PathTo1C`. Перед `/LoadConfigFromFiles` дерево XML приводится к профилю этой версии: штампы `version=`, вырезание свойств и mobile-функций новее цели, подстановка `CompatibilityMode` / `ConfigurationExtensionCompatibilityMode`.
-
-Явный приоритет выбора формата: `-DumpFormatVersion` → релиз `-PathTo1C` → штампы в файлах → умолчание.
+`-ConvertDumpFormat` — экспериментальная функция, по умолчанию выключена (`"ConvertDumpFormat": false` в `user.settings.json`). Обычная загрузка оставляет фрагмент со своими штампами `version=` и не запускает convert. Включать ключ или настройку только явно. Тогда целевой формат берётся из релиза в `-PathTo1C`, и перед `/LoadConfigFromFiles` дерево XML приводится к профилю этой версии: штампы, вырезание свойств и mobile-функций новее цели, подстановка `CompatibilityMode` / `ConfigurationExtensionCompatibilityMode`. Если из пути версию получить нельзя, берётся умолчание toolkit. `-DumpFormatVersion` задаёт формат только для `Normalize-ConfigurationDump` (новые заглушки и генерируемый корень): пустой параметр там означает штампы файлов, затем умолчание. На копию объекта из эталона convert действует лишь если версию передали явно.
 
 ### Соответствие платформа → формат
 
@@ -482,7 +480,7 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 | Кракозябры в консоли | Запуск из Windows PowerShell 5.1, не из `cmd` |
 | `python не найден` | Полный путь в `-Python` / `-PythonPath` |
 | Python не открывает скрипт (путь обрезан по пробелу) | Toolkit/Python в пути с пробелами: Load экранирует argv; иначе перенесите toolkit в путь без пробелов |
-| Свойство XML «не входит в состав объекта метаданных» / неизвестно стандартному реквизиту | Выгрузка новее платформы Load. Укажите полный `-PathTo1C` с каталогом релиза в пути — Load приведёт формат. Минимум платформы: **8.3.20** |
+| Свойство XML «не входит в состав объекта метаданных» / неизвестно стандартному реквизиту | Выгрузка новее платформы Load. Грузите на платформе того же формата, что и файлы. Минимум платформы: **8.3.20**. `-ConvertDumpFormat` — экспериментальный обход, по умолчанию выключен |
 | `Неизвестная версия формата` | Файлы новее платформы. Загружайте на платформе не старше формата файлов или выгружайте исходники той же линейкой |
 | WorkingTree «пустой» | `-RepoRoot` указывает на `.git`; изменения реально незафиксированы и лежат под корнями выгрузки |
 | Файл `.cf` занят (ошибка 32) | `-DumpCfgUniqueName` или другой `-DumpCfgOutPath` |

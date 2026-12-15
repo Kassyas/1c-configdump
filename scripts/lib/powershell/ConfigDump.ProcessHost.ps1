@@ -55,6 +55,11 @@ function New-ConfigDumpPowerShellFileArgumentList {
             if ($val -eq $true) {
                 $null = $parts.Add("-$key")
             }
+            elseif ($val -eq $false) {
+                # Явный false с формы перекрывает true в user.settings.json.
+                # Одиночные кавычки: в аргументе остаётся литерал $false.
+                $null = $parts.Add("-$key" + ':$false')
+            }
             continue
         }
         if ($null -eq $val) { continue }

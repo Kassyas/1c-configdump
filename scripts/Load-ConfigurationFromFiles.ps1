@@ -148,10 +148,13 @@
     Normalize-ConfigurationDump -EnsureDependencyStubs и strict-проверка (не применяется к частичной
     загрузке и к -ArchivePath).
 
+.PARAMETER ConvertDumpFormat
+    Экспериментальная функция, по умолчанию выключена
+    (и в user.settings.json ConvertDumpFormat=false): фрагмент грузится в своём формате.
+    С ключом XML приводится к формату платформы из PathTo1C перед загрузкой.
+
 .PARAMETER SkipFormatRepair
-    Не приводить XML выгрузки к целевому формату (штамп version, свойства, mobile, CompatibilityMode)
-    перед /LoadConfigFromFiles. По умолчанию repair выполняется. При частичной загрузке (-Files / -ListFile)
-    без этого ключа обрабатываются только перечисленные XML, а не весь каталог.
+    Отменяет экспериментальный -ConvertDumpFormat. Без конвертации ключ ничего не меняет.
 
 .PARAMETER NoAutoDependencyStubs
     Не вызывать автоматически Normalize-ConfigurationDump.ps1 -EnsureDependencyStubs при обнаружении
@@ -292,6 +295,8 @@ param(
 
     [switch] $SkipDependencyChecks,
 
+    [switch] $ConvertDumpFormat,
+
     [switch] $SkipFormatRepair,
 
     [switch] $NoAutoDependencyStubs,
@@ -323,7 +328,7 @@ $splat = Merge-ConfigDumpSettingsIntoBoundParameters -BoundParameters $PSBoundPa
     'PathTo1C', 'InfobasePath', 'ServerConnection', 'SourceDir', 'ArchivePath',
     'ListFile', 'Format', 'LogFile', 'ReferenceConfigurationRoot', 'MainConfigurationReferenceRoot',
     'MainConfigRootName', 'ExtensionRootName', 'ExtensionSourceDir', 'ExtensionName',
-    'PythonPath', 'DumpCfgOutPath', 'SessionLogPath'
+    'PythonPath', 'DumpCfgOutPath', 'SessionLogPath', 'ConvertDumpFormat'
 ) -AllowEmptySettings @('ExtensionRootName') `
     -SuppressSettingsWhenBound @{
         SourceDir         = @('ArchivePath', 'ListFile')

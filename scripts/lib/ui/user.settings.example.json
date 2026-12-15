@@ -25,6 +25,7 @@
     "ConfigSynonym": "Фрагмент конфигурации",
     "CompatibilityMode": "Version8_3_27",
     "DumpFormatVersion": "",
+    "ConvertDumpFormat": false,
     "DependencyStubCascadeMaxRounds": 3,
     "Format": "Hierarchical",
     "Mode": "Incremental",

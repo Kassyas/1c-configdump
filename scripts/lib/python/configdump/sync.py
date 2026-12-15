@@ -224,6 +224,7 @@ def configure_roots(main_root: str, extension_root: str) -> tuple[str, ...]:
 MD_TAG_TO_FOLDER: dict[str, str] = {
     "AccountingRegister": "AccountingRegisters",
     "AccumulationRegister": "AccumulationRegisters",
+    "Bot": "Bots",
     "BusinessProcess": "BusinessProcesses",
     "CalculationRegister": "CalculationRegisters",
     "Catalog": "Catalogs",
@@ -246,6 +247,7 @@ MD_TAG_TO_FOLDER: dict[str, str] = {
     "Enum": "Enums",
     "EventSubscription": "EventSubscriptions",
     "ExchangePlan": "ExchangePlans",
+    "ExternalDataSource": "ExternalDataSources",
     "FilterCriterion": "FilterCriteria",
     "FunctionalOption": "FunctionalOptions",
     "FunctionalOptionsParameter": "FunctionalOptionsParameters",
@@ -259,20 +261,28 @@ MD_TAG_TO_FOLDER: dict[str, str] = {
     "Sequence": "Sequences",
     "SessionParameter": "SessionParameters",
     "SettingsStorage": "SettingsStorages",
+    "Style": "Styles",
     "StyleItem": "StyleItems",
     "Subsystem": "Subsystems",
     "Task": "Tasks",
     "WebService": "WebServices",
+    "WebSocketClient": "WebSocketClients",
     "WSReference": "WSReferences",
     "XDTOPackage": "XDTOPackages",
 }
 
-# Все ключи совпадают с типами, для которых в SyntheticMetadataStubs.ps1 есть ветка Get-SyntheticMetadataBodyXml
-# (и Document/Catalog/Enum в Normalize-ConfigurationDump.ps1).
+# Ключи карты типов. У кого нет заглушки — UNSTUBBABLE_MD_TAGS, их pull-deps берёт из git.
 STUB_SYNTHETIC_MD_TAGS: frozenset[str] = frozenset(MD_TAG_TO_FOLDER.keys())
 
-# Если для типа нельзя сгенерировать приемлемую заглушку — сразу копировать из репозитория (расширять по мере необходимости).
-UNSTUBBABLE_MD_TAGS: frozenset[str] = frozenset()
+# Для этих типов нет пригодной синтетической заглушки: pull-deps копирует объект из репозитория.
+UNSTUBBABLE_MD_TAGS: frozenset[str] = frozenset(
+    {
+        "Bot",
+        "ExternalDataSource",
+        "Style",
+        "WebSocketClient",
+    }
+)
 
 
 def _md_tag_prefers_synthetic(md_tag: str) -> bool:
@@ -1465,7 +1475,7 @@ def pull_metadata_dependencies(
       1) pull-dynamic-list MainTable (без минимизации объектов из sync_archive_paths и полных bundle);
       2) Normalize-ConfigurationDump.ps1 -DependencyStubsOnly;
       3) из git — типы без алгоритма заглушки (UNSTUBBABLE_MD_TAGS и пр.).
-    Configuration.xml скрипт синка не пересобирает.
+    ChildObjects корня пересобирается по файлам на диске; Properties и uuid Configuration.xml не трогаются.
     """
     import sys
 

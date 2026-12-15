@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 from .layout import (
     DEFAULT_DUMP_FORMAT_VERSION,
+    convert_xml_to_format_version,
     detect_dump_format_version,
     format_version_from_xml_head,
     standard_attribute_type_reduction_line,
@@ -97,10 +98,14 @@ _MD_OBJECT_ROOT_TAGS = frozenset(
         "Sequence",
         "SessionParameter",
         "SettingsStorage",
+        "Bot",
+        "ExternalDataSource",
+        "Style",
         "StyleItem",
         "Subsystem",
         "Task",
         "WebService",
+        "WebSocketClient",
         "WSReference",
         "XDTOPackage",
     }
@@ -497,6 +502,7 @@ def strip_missing_form_and_template_child_objects(dump_root: Path) -> list[str]:
 MD_TAG_TO_FOLDER: dict[str, str] = {
     "AccountingRegister": "AccountingRegisters",
     "AccumulationRegister": "AccumulationRegisters",
+    "Bot": "Bots",
     "BusinessProcess": "BusinessProcesses",
     "CalculationRegister": "CalculationRegisters",
     "Catalog": "Catalogs",
@@ -519,6 +525,7 @@ MD_TAG_TO_FOLDER: dict[str, str] = {
     "Enum": "Enums",
     "EventSubscription": "EventSubscriptions",
     "ExchangePlan": "ExchangePlans",
+    "ExternalDataSource": "ExternalDataSources",
     "FilterCriterion": "FilterCriteria",
     "FunctionalOption": "FunctionalOptions",
     "FunctionalOptionsParameter": "FunctionalOptionsParameters",
@@ -532,10 +539,12 @@ MD_TAG_TO_FOLDER: dict[str, str] = {
     "Sequence": "Sequences",
     "SessionParameter": "SessionParameters",
     "SettingsStorage": "SettingsStorages",
+    "Style": "Styles",
     "StyleItem": "StyleItems",
     "Subsystem": "Subsystems",
     "Task": "Tasks",
     "WebService": "WebServices",
+    "WebSocketClient": "WebSocketClients",
     "WSReference": "WSReferences",
     "XDTOPackage": "XDTOPackages",
 }
@@ -736,17 +745,50 @@ def _copy_object_xml_from_reference(
     reference_root: Path,
     folder: str,
     name: str,
+    *,
+    dump_format_version: str = "",
 ) -> bool:
+    """Копирует XML объекта из эталона.
+
+    dump_format_version пустой — байты эталона как есть (формат не конвертируется).
+    Непустой — экспериментальный convert к этому формату: штамп version и свойства профиля.
+    Обычная загрузка версию не передаёт.
+    """
     src = reference_root / folder / f"{name}.xml"
     if not src.is_file():
         return False
     try:
         data = src.read_bytes()
-        dump_xml.parent.mkdir(parents=True, exist_ok=True)
-        dump_xml.write_bytes(data)
-        return True
     except OSError:
         return False
+    try:
+        dump_xml.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    ver = dump_format_version.strip()
+    if not ver:
+        try:
+            dump_xml.write_bytes(data)
+        except OSError:
+            return False
+        return True
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            dump_xml.write_bytes(data)
+        except OSError:
+            return False
+        return True
+    converted = convert_xml_to_format_version(text, ver)
+    try:
+        if converted is text:
+            dump_xml.write_bytes(data)
+        else:
+            _write_dump_xml_preserving_bom(dump_xml, converted, data)
+    except OSError:
+        return False
+    return True
 
 
 def _copy_object_ext_bits_from_reference(
@@ -831,9 +873,17 @@ def _copy_named_object_from_reference(
     name: str,
     md_tag: str,
     extra_ext: tuple[str, ...] = (),
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     dst = dump_root / folder / f"{name}.xml"
-    if not _copy_object_xml_from_reference(dst, reference_root, folder, name):
+    if not _copy_object_xml_from_reference(
+        dst,
+        reference_root,
+        folder,
+        name,
+        dump_format_version=dump_format_version,
+    ):
         return []
     _ensure_child_in_configuration_xml(dump_root, md_tag, name)
     rows = [f"эталон:{folder}/{name}.xml"]
@@ -857,6 +907,8 @@ _RX_CHART_OF_ACCOUNTS_REF = re.compile(
 def repair_designer_fragment_blockers(
     dump_root: Path,
     reference_root: Path | None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     """
     Добор из эталона (или удаление) того, на чём падает /LoadConfigFromFiles
@@ -898,6 +950,7 @@ def repair_designer_fragment_blockers(
                 coa_name,
                 "ChartOfAccounts",
                 extra_ext=("Ext/Predefined.xml",),
+                dump_format_version=dump_format_version,
             )
             done.extend(copied)
 
@@ -930,6 +983,7 @@ def repair_designer_fragment_blockers(
                     mod_name,
                     "CommonModule",
                     extra_ext=("Ext/Module.bsl",),
+                    dump_format_version=dump_format_version,
                 )
             if copied:
                 done.extend(copied)
@@ -952,6 +1006,7 @@ def repair_designer_fragment_blockers(
                     "SessionParameters",
                     name,
                     "SessionParameter",
+                    dump_format_version=dump_format_version,
                 )
             )
 
@@ -1002,51 +1057,56 @@ def _is_document_stub(text: str) -> bool:
     return empty_children and "<Attribute" not in text and "<TabularSection" not in text
 
 
-# Порядок типов в ChildObjects корня Configuration.xml (как в типовой выгрузке платформы).
+# Порядок ChildObjects корня как в выгрузке платформы (golden 2.13–2.20).
+# WebSocketClient есть с 2.20; в более ранних форматах тега просто нет в файле.
 _CONFIG_CHILD_TAG_ORDER: tuple[str, ...] = (
     "Language",
     "Subsystem",
     "StyleItem",
+    "Style",
     "CommonPicture",
-    "CommonModule",
-    "CommonAttribute",
     "SessionParameter",
     "Role",
-    "CommonCommand",
-    "CommandGroup",
-    "CommonForm",
     "CommonTemplate",
     "FilterCriterion",
-    "Constant",
-    "DefinedType",
+    "CommonModule",
+    "CommonAttribute",
+    "ExchangePlan",
+    "XDTOPackage",
+    "WebService",
+    "HTTPService",
+    "WSReference",
+    "WebSocketClient",
+    "EventSubscription",
+    "ScheduledJob",
+    "SettingsStorage",
     "FunctionalOption",
     "FunctionalOptionsParameter",
-    "SettingsStorage",
-    "ExchangePlan",
-    "DocumentNumerator",
-    "Sequence",
+    "DefinedType",
+    "Bot",
+    "CommonCommand",
+    "CommandGroup",
+    "Constant",
+    "CommonForm",
     "Catalog",
     "Document",
+    "DocumentNumerator",
+    "Sequence",
     "DocumentJournal",
     "Enum",
-    "ChartOfAccounts",
-    "ChartOfCalculationTypes",
-    "ChartOfCharacteristicTypes",
+    "Report",
+    "DataProcessor",
     "InformationRegister",
     "AccumulationRegister",
+    "ChartOfCharacteristicTypes",
+    "ChartOfAccounts",
     "AccountingRegister",
+    "ChartOfCalculationTypes",
     "CalculationRegister",
     "BusinessProcess",
     "Task",
-    "Report",
-    "DataProcessor",
-    "HTTPService",
-    "WebService",
-    "WSReference",
-    "XDTOPackage",
+    "ExternalDataSource",
     "IntegrationService",
-    "EventSubscription",
-    "ScheduledJob",
 )
 
 
@@ -1118,12 +1178,16 @@ def rebuild_configuration_child_objects(
     wanted: set[tuple[str, str]] = {
         (tag, name) for tag, names in present.items() for name in names
     }
-    current = get_child_keys(dump_root)
-    current_pairs = set()
-    for key in current:
-        tag, _, name = key.partition(".")
-        if tag and name:
-            current_pairs.add((tag, name))
+    # Тот же последний ChildObjects, что и при записи: файл уже прочитан, второй разбор не нужен.
+    matches = list(re.finditer(r"<ChildObjects\s*/>|<ChildObjects>(.*?)</ChildObjects>", text, re.DOTALL))
+    if not matches:
+        return []
+    hit = matches[-1]
+    current_pairs: set[tuple[str, str]] = set()
+    for child in re.finditer(r"<([A-Za-z][A-Za-z0-9]*)>([^<]+)</\1>", hit.group(1) or ""):
+        name = html.unescape(child.group(2)).strip()
+        if name:
+            current_pairs.add((child.group(1), name))
 
     added = sorted(wanted - current_pairs)
     removed = sorted(current_pairs - wanted)
@@ -1139,17 +1203,8 @@ def rebuild_configuration_child_objects(
         f"\t\t\t<{tag}>{html.escape(name, quote=False)}</{tag}>"
         for tag, name in sorted_pairs
     ]
-    new_body = "\n".join(lines)
-
-    # Заменяем содержимое ChildObjects корня Configuration (последний <ChildObjects> в файле).
-    matches = list(re.finditer(r"<ChildObjects\s*/>|<ChildObjects>(.*?)</ChildObjects>", text, re.DOTALL))
-    if not matches:
-        return []
-    hit = matches[-1]
-    if hit.group(0).endswith("/>"):
-        replacement = "<ChildObjects>\n" + new_body + "\n\t\t</ChildObjects>"
-    else:
-        replacement = "<ChildObjects>\n" + new_body + "\n\t\t</ChildObjects>"
+    new_body = "\r\n".join(lines)
+    replacement = "<ChildObjects>\r\n" + new_body + "\r\n\t\t</ChildObjects>"
     new_text = text[: hit.start()] + replacement + text[hit.end():]
     if new_text == text:
         return []
@@ -1244,20 +1299,6 @@ def _read_task_xml(dump_root: Path, name: str) -> str:
         return ""
 
 
-def _first_usable_task_name(dump_root: Path) -> str:
-    tasks = dump_root / "Tasks"
-    if not tasks.is_dir():
-        return ""
-    for p in sorted(tasks.glob("*.xml")):
-        try:
-            text = p.read_text(encoding="utf-8-sig")
-        except OSError:
-            continue
-        if _task_xml_is_usable(text):
-            return p.stem
-    return ""
-
-
 def _parse_bp_task_name(text: str) -> str:
     task_m = re.search(r"<Task>([^<]+)</Task>", text)
     if not task_m:
@@ -1266,20 +1307,35 @@ def _parse_bp_task_name(text: str) -> str:
     return tm.group(1) if tm else ""
 
 
-def _set_bp_task_name(text: str, task_name: str) -> str:
-    new_text = re.sub(r"<Task\s*/>", f"<Task>Task.{task_name}</Task>", text)
-    return re.sub(r"<Task>[^<]*</Task>", f"<Task>Task.{task_name}</Task>", new_text)
-
-
 def _ensure_named_task(
     dump_root: Path,
     reference_root: Path | None,
     task_name: str,
     done: list[str],
+    *,
+    dump_format_version: str = "",
 ) -> bool:
+    """Задача БП должна лежать во фрагменте. Если файла нет — берём XML из эталона."""
     if not task_name:
         return False
-    return _task_xml_is_usable(_read_task_xml(dump_root, task_name))
+    if _task_xml_is_usable(_read_task_xml(dump_root, task_name)):
+        return True
+    if reference_root is None:
+        return False
+    dst = dump_root / "Tasks" / f"{task_name}.xml"
+    if not _copy_object_xml_from_reference(
+        dst,
+        reference_root,
+        "Tasks",
+        task_name,
+        dump_format_version=dump_format_version,
+    ):
+        return False
+    if not _task_xml_is_usable(_read_task_xml(dump_root, task_name)):
+        return False
+    done.append(f"эталон:Tasks/{task_name}.xml")
+    rebuild_configuration_child_objects(dump_root)
+    return True
 
 
 def _repair_business_process_task(
@@ -1289,17 +1345,25 @@ def _repair_business_process_task(
     raw0: bytes,
     reference_root: Path | None,
     done: list[str],
+    *,
+    dump_format_version: str = "",
 ) -> str:
-    """Оставляет задачу, на которую ссылается БП, либо первую пригодную задачу этой выгрузки."""
+    """Оставляет задачу, на которую ссылается БП. Чужую задачу фрагмента не подставляет.
+
+    Пустой <Task/> — штатная выгрузка платформы (golden 2.13–2.20), такой процесс не ломаем.
+    «missing» только если имя задачи есть, а файла нет ни во фрагменте, ни в эталоне.
+    """
+    del xml_path, raw0
     task_name = _parse_bp_task_name(text)
-    if _ensure_named_task(dump_root, reference_root, task_name, done):
+    if not task_name:
         return "ok"
-    fallback = _first_usable_task_name(dump_root)
-    if fallback:
-        new_text = _set_bp_task_name(text, fallback)
-        if new_text != text:
-            _write_dump_xml_preserving_bom(xml_path, new_text, raw0)
-            done.append(f"задачаБП:{xml_path.relative_to(dump_root).as_posix()}")
+    if _ensure_named_task(
+        dump_root,
+        reference_root,
+        task_name,
+        done,
+        dump_format_version=dump_format_version,
+    ):
         return "ok"
     return "missing"
 
@@ -1720,6 +1784,8 @@ def _command_group_exists(dump_root: Path, value: str) -> bool:
 def _ensure_referenced_command_groups(
     dump_root: Path,
     reference_root: Path | None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     done: list[str] = []
     names: set[str] = set()
@@ -1735,7 +1801,12 @@ def _ensure_referenced_command_groups(
         if (dump_root / "CommandGroups" / f"{name}.xml").is_file():
             continue
         copied = _copy_named_object_from_reference(
-            dump_root, reference_root, "CommandGroups", name, "CommandGroup"
+            dump_root,
+            reference_root,
+            "CommandGroups",
+            name,
+            "CommandGroup",
+            dump_format_version=dump_format_version,
         )
         if copied:
             done.extend(copied)
@@ -1945,29 +2016,65 @@ def _cht_predefined_type_block(cht_text: str) -> str:
     return "<Type>\n\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t</Type>"
 
 
+_RX_ABSENT_CFG_V8_TYPE = re.compile(
+    r"[ \t]*<v8:Type(?:\s[^>]*)?>(?:cfg:|d\d+p\d+:)"
+    r"(\w+)\.([А-Яа-яЁёA-Za-z0-9_]+)</v8:Type>[ \t]*\r?\n?"
+)
+
+
+def _strip_absent_cfg_v8_types(text: str, present: set[str]) -> str:
+    """Убирает cfg:/dNpN: типы, объекта которых нет во фрагменте."""
+
+    def _drop(match: re.Match[str]) -> str:
+        if _cfg_type_is_present(match.group(1), match.group(2), present):
+            return match.group(0)
+        return ""
+
+    new_text = _RX_ABSENT_CFG_V8_TYPE.sub(_drop, text)
+
+    def _fill_empty_type(match: re.Match[str]) -> str:
+        if "<v8:Type" in match.group(1):
+            return match.group(0)
+        return "<Type>\n\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t</Type>"
+
+    return re.sub(r"<Type>(.*?)</Type>", _fill_empty_type, new_text, flags=re.DOTALL)
+
+
+def _clear_absent_characteristic_ext_values(text: str, present: set[str]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        value = match.group(1).strip()
+        if not value or _md_value_is_present(value, present):
+            return match.group(0)
+        return "<CharacteristicExtValues/>"
+
+    return re.sub(
+        r"<CharacteristicExtValues>([^<]*)</CharacteristicExtValues>",
+        _repl,
+        text,
+    )
+
+
 def _align_cht_predefined_with_plan_type(
     dump_root: Path,
     reference_root: Path | None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     """
     Эталонный Predefined на полном Type плана падает: конфигуратор отбрасывает
-    часть cfg:* и сравнивает уже суженный Type с элементами.
-    Predefined нужен только если на ChartOfCharacteristicTypes.X.Имя есть ссылка
-    (план счетов и т.п.). Тип элементов — xs:string, в Type плана тоже добавляется
-    xs:string, чтобы элемент был подмножеством.
+    cfg:* объектов, которых нет во фрагменте, и сравнивает уже суженный Type
+    с элементами. Такие типы снимаются с плана. Predefined нужен только если на
+    ChartOfCharacteristicTypes.X.Имя есть ссылка. Тип элементов — xs:string,
+    в Type плана тоже добавляется xs:string, чтобы элемент был подмножеством.
     """
     done: list[str] = []
     cht_dir = dump_root / "ChartsOfCharacteristicTypes"
     if not cht_dir.is_dir():
         return done
+    present = _present_metadata_keys(dump_root)
     needed = _collect_cht_predefined_ref_names(dump_root)
     for xml_path in cht_dir.glob("*.xml"):
         pred = cht_dir / xml_path.stem / "Ext" / "Predefined.xml"
-        if xml_path.stem not in needed:
-            if pred.is_file():
-                pred.unlink()
-                done.append(f"предопрПВХ:{pred.relative_to(dump_root).as_posix()}")
-            continue
         try:
             raw_cht = xml_path.read_bytes()
             cht_text = raw_cht.decode("utf-8-sig")
@@ -1975,11 +2082,19 @@ def _align_cht_predefined_with_plan_type(
             continue
         # Синтетическая заглушка ПВХ (только xs:string, без реального Type плана и
         # без EmptyRef) ломает загрузку: «Тип предопределенного вида характеристики
-        # не соответствует типу плана вида характеристики (EmptyRef)». Если есть
-        # эталон — берём его XML целиком (реальный Type cfg:CatalogRef.* + EmptyRef).
-        if reference_root is not None and _is_synthetic_cht_stub(cht_text):
+        # не соответствует типу плана вида характеристики (EmptyRef)». Если на план
+        # есть ссылка и есть эталон — берём его XML целиком.
+        if (
+            xml_path.stem in needed
+            and reference_root is not None
+            and _is_synthetic_cht_stub(cht_text)
+        ):
             if _copy_object_xml_from_reference(
-                xml_path, reference_root, "ChartsOfCharacteristicTypes", xml_path.stem
+                xml_path,
+                reference_root,
+                "ChartsOfCharacteristicTypes",
+                xml_path.stem,
+                dump_format_version=dump_format_version,
             ):
                 done.append(f"эталон:ChartsOfCharacteristicTypes/{xml_path.name}")
                 try:
@@ -1987,6 +2102,20 @@ def _align_cht_predefined_with_plan_type(
                     cht_text = raw_cht.decode("utf-8-sig")
                 except (OSError, UnicodeDecodeError):
                     continue
+        cleaned = _clear_absent_characteristic_ext_values(
+            _strip_absent_cfg_v8_types(cht_text, present),
+            present,
+        )
+        if cleaned != cht_text:
+            _write_dump_xml_preserving_bom(xml_path, cleaned, raw_cht)
+            done.append(f"типПВХсрез:{xml_path.name}")
+            cht_text = cleaned
+            raw_cht = xml_path.read_bytes()
+        if xml_path.stem not in needed:
+            if pred.is_file():
+                pred.unlink()
+                done.append(f"предопрПВХ:{pred.relative_to(dump_root).as_posix()}")
+            continue
         new_cht = _ensure_xs_string_in_cht_plan_type(cht_text)
         if new_cht != cht_text:
             _write_dump_xml_preserving_bom(xml_path, new_cht, raw_cht)
@@ -1994,7 +2123,6 @@ def _align_cht_predefined_with_plan_type(
         type_block = _cht_predefined_type_block(new_cht)
         type_inner_m = re.search(r"(?s)<Type>(.*)</Type>", type_block)
         type_inner = type_inner_m.group(1).strip() if type_inner_m else _CHT_PREDEFINED_STRING_TYPE
-        pred_from_reference = False
         if reference_root is not None:
             ref_pred = (
                 reference_root
@@ -2013,15 +2141,11 @@ def _align_cht_predefined_with_plan_type(
                         ("Ext/Predefined.xml",),
                     )
                 )
-                pred_from_reference = True
         if not pred.is_file():
             _write_minimal_cht_predefined(
                 pred, needed[xml_path.stem], type_inner, dump_root=dump_root
             )
             done.append(f"предопрПВХсозд:{pred.relative_to(dump_root).as_posix()}")
-            continue
-        if pred_from_reference:
-            # Эталонный Predefined уже согласован с эталонным Type плана — не сужаем.
             continue
         try:
             raw0 = pred.read_bytes()
@@ -3429,6 +3553,8 @@ def _stabilize_query_only_lists(dump_root: Path) -> list[str]:
 def apply_fragment_designer_load_fixes(
     dump_root: Path,
     reference_root: Path | None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     """
     Добивка фрагмента под /LoadConfigFromFiles: ввод по строке без Кода,
@@ -3543,7 +3669,13 @@ def apply_fragment_designer_load_fixes(
             except (OSError, UnicodeDecodeError):
                 continue
             status = _repair_business_process_task(
-                dump_root, xml_path, text, raw0, ref, done
+                dump_root,
+                xml_path,
+                text,
+                raw0,
+                ref,
+                done,
+                dump_format_version=dump_format_version,
             )
             if status == "ok":
                 continue
@@ -3563,9 +3695,17 @@ def apply_fragment_designer_load_fixes(
     done.extend(_uniquify_http_service_root_urls(dump_root))
     done.extend(_ensure_ext_dimension_characteristic_plans(dump_root))
     done.extend(_strip_broken_characteristics(dump_root))
-    done.extend(_align_cht_predefined_with_plan_type(dump_root, ref))
+    done.extend(
+        _align_cht_predefined_with_plan_type(
+            dump_root, ref, dump_format_version=dump_format_version
+        )
+    )
     done.extend(_strip_unavailable_ext_dimension_types(dump_root))
-    done.extend(_ensure_referenced_command_groups(dump_root, ref))
+    done.extend(
+        _ensure_referenced_command_groups(
+            dump_root, ref, dump_format_version=dump_format_version
+        )
+    )
     done.extend(_strip_unavailable_command_interface(dump_root))
     done.extend(_repair_role_rights_for_fragment(dump_root))
     group_ref = _first_command_group_ref(dump_root, ref)
@@ -3624,6 +3764,12 @@ def _repair_role_rights_for_fragment(dump_root: Path) -> list[str]:
                 return block
             if ref in present:
                 return block
+            # Catalog.Есть.Attribute.ИНН и команды остаются, пока сам объект во фрагменте.
+            # Вложенный объект (Subsystem.A.Subsystem.B) — отдельный файл, его не оставляем.
+            parts = ref.split(".")
+            parent = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else ""
+            if parent in present and (len(parts) == 2 or parts[2] not in _MD_OBJECT_ROOT_TAGS):
+                return block
             return ""
 
         new_text = re.sub(r"(?s)<object>.*?</object>", _drop_object, new_text)
@@ -3636,19 +3782,25 @@ def _repair_role_rights_for_fragment(dump_root: Path) -> list[str]:
 def repair_incomplete_fragment_metadata(
     dump_root: Path,
     reference_root: Path | None = None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     """
     Пустые заглушки EventSubscription / ScheduledJob / журнал / БП / ПВР
     не проходят проверку конфигуратора. Берём XML из эталона или чиним на месте.
+    Скопированный эталон приводится к dump_format_version.
     """
     dump_root = dump_root.resolve()
     ref = reference_root.resolve() if reference_root else None
     done: list[str] = []
+    fmt = dump_format_version.strip()
 
     def _try_copy(folder: str, xml_path: Path) -> bool:
         if ref is None:
             return False
-        return _copy_object_xml_from_reference(xml_path, ref, folder, xml_path.stem)
+        return _copy_object_xml_from_reference(
+            xml_path, ref, folder, xml_path.stem, dump_format_version=fmt
+        )
 
     ev_dir = dump_root / "EventSubscriptions"
     if ev_dir.is_dir():
@@ -3716,13 +3868,17 @@ def repair_incomplete_fragment_metadata(
                 done.append(f"эталон:BusinessProcesses/{xml_path.name}")
                 raw0 = xml_path.read_bytes()
                 text = raw0.decode("utf-8-sig")
-            task_name = _parse_bp_task_name(text)
-            if task_name:
-                status = _repair_business_process_task(
-                    dump_root, xml_path, text, raw0, ref, done
-                )
-                if status == "ok":
-                    continue
+            status = _repair_business_process_task(
+                dump_root,
+                xml_path,
+                text,
+                raw0,
+                ref,
+                done,
+                dump_format_version=fmt,
+            )
+            if status == "ok":
+                continue
             xml_path.unlink()
             _remove_child_from_configuration_xml(dump_root, "BusinessProcess", xml_path.stem)
             done.append(f"удалено:BusinessProcesses/{xml_path.name}")
@@ -3744,9 +3900,17 @@ def repair_incomplete_fragment_metadata(
 
     group_ref = _first_command_group_ref(dump_root, ref)
     done.extend(_fill_empty_command_groups(dump_root, group_ref))
-    done.extend(repair_synthetic_register_stubs_from_reference(dump_root, ref))
-    done.extend(repair_designer_fragment_blockers(dump_root, ref))
-    done.extend(apply_fragment_designer_load_fixes(dump_root, ref))
+    done.extend(
+        repair_synthetic_register_stubs_from_reference(
+            dump_root, ref, dump_format_version=fmt
+        )
+    )
+    done.extend(
+        repair_designer_fragment_blockers(dump_root, ref, dump_format_version=fmt)
+    )
+    done.extend(
+        apply_fragment_designer_load_fixes(dump_root, ref, dump_format_version=fmt)
+    )
 
     return done
 
@@ -3772,6 +3936,8 @@ def _is_synthetic_register_stub(text: str) -> bool:
 def repair_synthetic_register_stubs_from_reference(
     dump_root: Path,
     reference_root: Path | None = None,
+    *,
+    dump_format_version: str = "",
 ) -> list[str]:
     """
     Заменяет синтетические заглушки регистров (одно измерение «Ключ»/«Измерение»)
@@ -3795,7 +3961,13 @@ def repair_synthetic_register_stubs_from_reference(
                 continue
             if not _is_synthetic_register_stub(text):
                 continue
-            if _copy_object_xml_from_reference(xml_path, ref, folder, xml_path.stem):
+            if _copy_object_xml_from_reference(
+                xml_path,
+                ref,
+                folder,
+                xml_path.stem,
+                dump_format_version=dump_format_version,
+            ):
                 done.append(f"эталон:{folder}/{xml_path.name}")
     return done
 
@@ -5635,6 +5807,14 @@ def main() -> int:
     )
     p_repair.add_argument("--dump-root", required=True)
     p_repair.add_argument("--reference-root", default="")
+    p_repair.add_argument(
+        "--dump-format-version",
+        default="",
+        help=(
+            "Экспериментально: целевой формат XML, скопированного из эталона. "
+            "Пусто (по умолчанию) — не конвертировать, оставить формат эталона."
+        ),
+    )
 
     p_dl = sub.add_parser(
         "pull-dynamic-list-main-tables",
@@ -5751,7 +5931,11 @@ def main() -> int:
         if ref is not None and not ref.is_dir():
             print(f"Эталон не найден: {ref}", file=sys.stderr)
             ref = None
-        rows = repair_incomplete_fragment_metadata(dump_root, ref)
+        rows = repair_incomplete_fragment_metadata(
+            dump_root,
+            ref,
+            dump_format_version=str(getattr(args, "dump_format_version", "") or ""),
+        )
         for row in rows:
             print(row)
         print(f"Готово. Исправлено неполных заглушек: {len(rows)}")

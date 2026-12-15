@@ -8,6 +8,16 @@ on:
       - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
       - "scripts/lib/powershell/ConfigDump.Defaults.ps1"
       - "scripts/lib/python/configdump/layout.py"
+      - "scripts/lib/python/configdump/metadata_checks.py"
+      - "scripts/Normalize-ConfigurationDump.ps1"
+      - "scripts/Load-ConfigurationFromFiles.ps1"
+      - "scripts/lib/powershell/ConfigDump.Load.ps1"
+      - "scripts/lib/powershell/ConfigDump.Settings.ps1"
+      - "scripts/lib/powershell/ConfigDump.Commands.ps1"
+      - "scripts/lib/powershell/ConfigDump.ProcessHost.ps1"
+      - "scripts/lib/powershell/ConfigDump.SyntheticStubs.ps1"
+      - "scripts/lib/python/configdump/sync.py"
+      - "scripts/Start-ConfigDumpUi.Host.ps1"
       - "scripts/tools/**"
       - "testdata/golden/**"
       - "third_party/xsd/**"
@@ -19,6 +29,16 @@ on:
       - "scripts/lib/powershell/ConfigDump.FormatProfile.ps1"
       - "scripts/lib/powershell/ConfigDump.Defaults.ps1"
       - "scripts/lib/python/configdump/layout.py"
+      - "scripts/lib/python/configdump/metadata_checks.py"
+      - "scripts/Normalize-ConfigurationDump.ps1"
+      - "scripts/Load-ConfigurationFromFiles.ps1"
+      - "scripts/lib/powershell/ConfigDump.Load.ps1"
+      - "scripts/lib/powershell/ConfigDump.Settings.ps1"
+      - "scripts/lib/powershell/ConfigDump.Commands.ps1"
+      - "scripts/lib/powershell/ConfigDump.ProcessHost.ps1"
+      - "scripts/lib/powershell/ConfigDump.SyntheticStubs.ps1"
+      - "scripts/lib/python/configdump/sync.py"
+      - "scripts/Start-ConfigDumpUi.Host.ps1"
       - "scripts/tools/**"
       - "testdata/golden/**"
       - "third_party/xsd/**"
@@ -60,6 +80,9 @@ jobs:
 
       - name: Extract check + convert smoke
         run: python scripts/tools/ci_format_profile_smoke.py
+
+      - name: Fragment prod cases
+        run: python scripts/tools/ci_fragment_prod_cases.py
 
       - name: XSD validate (schema + admissibility + document)
         run: python scripts/tools/validate_dump_against_xsd.py --mode all

@@ -138,10 +138,15 @@ $script:ScriptsRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRo
     Normalize-ConfigurationDump -EnsureDependencyStubs и strict-проверка (не применяется к частичной
     загрузке и к -ArchivePath).
 
+.PARAMETER ConvertDumpFormat
+    Экспериментальная функция, по умолчанию выключена. Привести XML к формату платформы из PathTo1C
+    (штамп version, свойства, mobile, CompatibilityMode) перед /LoadConfigFromFiles.
+    Без ключа фрагмент грузится в своём формате, алгоритмы convert не запускаются.
+    То же значение можно записать в user.settings.json (ConvertDumpFormat=false).
+
 .PARAMETER SkipFormatRepair
-    Не приводить XML выгрузки к целевому формату (штамп version, свойства, mobile, CompatibilityMode)
-    перед /LoadConfigFromFiles. По умолчанию repair выполняется. При частичной загрузке (-Files / -ListFile)
-    без этого ключа обрабатываются только перечисленные XML, а не весь каталог.
+    Отменяет экспериментальный -ConvertDumpFormat целиком: и обход дерева, и приведение копий из эталона.
+    Без -ConvertDumpFormat конвертация и так не запускается.
 
 .PARAMETER NoAutoDependencyStubs
     Не вызывать автоматически Normalize-ConfigurationDump.ps1 -EnsureDependencyStubs при обнаружении
@@ -276,6 +281,8 @@ param(
     [switch] $ValidateMetadataRefs,
 
     [switch] $SkipDependencyChecks,
+
+    [switch] $ConvertDumpFormat,
 
     [switch] $SkipFormatRepair,
 
@@ -1218,16 +1225,30 @@ else {
     $script:ResolvedExtensionRootName = if ($null -eq $ExtensionRootName) { '' } else { $ExtensionRootName.Trim() }
 }
 
-# Версия формата XML и CompatibilityMode — по релизу платформы из PathTo1C.
-$script:ResolvedDumpFormatVersion = Resolve-ConfigDumpFormatVersionFrom1CPath -PathTo1C $PathTo1C
-if ([string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
-    $script:ResolvedDumpFormatVersion = Get-ConfigDumpDefaultDumpFormatVersion
+# ConvertDumpFormat — экспериментальная функция, по умолчанию выключена.
+# Выгрузка остаётся со своими штампами. -SkipFormatRepair отменяет ключ целиком.
+$script:FormatConversionRequested = [bool]$ConvertDumpFormat -and -not $SkipFormatRepair
+if ($script:FormatConversionRequested) {
+    $script:ResolvedDumpFormatVersion = Resolve-ConfigDumpFormatVersionFrom1CPath -PathTo1C $PathTo1C
+    if ([string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+        $script:ResolvedDumpFormatVersion = Get-ConfigDumpDefaultDumpFormatVersion
+    }
+    $script:ResolvedCompatibilityMode = Resolve-ConfigDumpCompatibilityModeFrom1CPath -PathTo1C $PathTo1C
+    if ([string]::IsNullOrWhiteSpace($script:ResolvedCompatibilityMode)) {
+        $script:ResolvedCompatibilityMode = Get-ConfigDumpCompatibilityModeForFormatVersion -DumpFormatVersion $script:ResolvedDumpFormatVersion
+    }
+    Write-LogHost ("Экспериментальная конвертация формата включена: цель {0} (CompatibilityMode={1})" -f $script:ResolvedDumpFormatVersion, $script:ResolvedCompatibilityMode) -ForegroundColor DarkCyan
 }
-$script:ResolvedCompatibilityMode = Resolve-ConfigDumpCompatibilityModeFrom1CPath -PathTo1C $PathTo1C
-if ([string]::IsNullOrWhiteSpace($script:ResolvedCompatibilityMode)) {
-    $script:ResolvedCompatibilityMode = Get-ConfigDumpCompatibilityModeForFormatVersion -DumpFormatVersion $script:ResolvedDumpFormatVersion
+else {
+    $script:ResolvedDumpFormatVersion = ''
+    $script:ResolvedCompatibilityMode = ''
+    if ($SkipFormatRepair -and $ConvertDumpFormat) {
+        Write-LogHost 'Экспериментальная конвертация формата не выполняется (-SkipFormatRepair).' -ForegroundColor DarkGray
+    }
+    else {
+        Write-LogHost 'Экспериментальная конвертация формата выключена: выгрузка остаётся в своём формате.' -ForegroundColor DarkGray
+    }
 }
-Write-LogHost ("Целевой формат выгрузки: {0} (CompatibilityMode={1})" -f $script:ResolvedDumpFormatVersion, $script:ResolvedCompatibilityMode) -ForegroundColor DarkCyan
 
 $SourceDirFull = $null
 $autoExtensionDirFull = $null
@@ -1446,6 +1467,10 @@ if ($hasDir -and -not $partial) {
         $null = $repairArgs.Add('--reference-root')
         $null = $repairArgs.Add($resolvedRefRootMain)
     }
+    if (-not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+        $null = $repairArgs.Add('--dump-format-version')
+        $null = $repairArgs.Add($script:ResolvedDumpFormatVersion)
+    }
     $repairMain = Invoke-PythonMetadataChecks -Arguments @($repairArgs) -CaptureOutput -TimingLabel 'repair-incomplete-stubs: основная выгрузка'
     foreach ($line in @($repairMain.Output)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -1471,6 +1496,10 @@ if ($hasDir -and -not $partial) {
         if (-not [string]::IsNullOrWhiteSpace($extRef)) {
             $null = $repairExtArgs.Add('--reference-root')
             $null = $repairExtArgs.Add($extRef)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+            $null = $repairExtArgs.Add('--dump-format-version')
+            $null = $repairExtArgs.Add($script:ResolvedDumpFormatVersion)
         }
         $repairExt = Invoke-PythonMetadataChecks -Arguments @($repairExtArgs) -CaptureOutput -TimingLabel 'repair-incomplete-stubs: расширение'
         foreach ($line in @($repairExt.Output)) {
@@ -1635,10 +1664,7 @@ if ($Visible) {
 
 # Привести выгрузку к профилю целевого формата (штамп, свойства, mobile, CompatibilityMode).
 # Частичная загрузка (-Files / -ListFile): только этот список, без обхода всего SourceDir.
-if ($hasDir -and $SkipFormatRepair) {
-    Write-LogHost 'Приведение формата XML пропущено (-SkipFormatRepair).' -ForegroundColor DarkGray
-}
-elseif ($hasDir -and -not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
+if ($hasDir -and $script:FormatConversionRequested -and -not [string]::IsNullOrWhiteSpace($script:ResolvedDumpFormatVersion)) {
     $swFmt = [System.Diagnostics.Stopwatch]::StartNew()
     if ($partial) {
         $nMain = Repair-ConfigDumpTreeFormatVersion -DumpRootFull $SourceDirFull -DumpFormatVersion $script:ResolvedDumpFormatVersion -Partial -Files $Files -ListFile $ListFile

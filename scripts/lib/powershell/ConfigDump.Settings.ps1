@@ -40,6 +40,8 @@ function Get-ConfigDumpDefaultSettings {
         ConfigSynonym                 = 'Фрагмент конфигурации'
         CompatibilityMode             = 'Version8_3_27'
         DumpFormatVersion             = ''
+        # Экспериментальная конвертация при загрузке. По умолчанию не используется.
+        ConvertDumpFormat             = $false
         DependencyStubCascadeMaxRounds = 3
         Format                        = 'Hierarchical'
         Mode                          = 'Incremental'
@@ -76,7 +78,8 @@ function Get-ConfigDumpSettingDefinitions {
         @{ Name = 'ConfigName'; Kind = 'string'; Title = 'Имя фрагмента'; Description = 'Name в генерируемом Configuration.xml при нормализации.' }
         @{ Name = 'ConfigSynonym'; Kind = 'string'; Title = 'Синоним фрагмента'; Description = 'Синоним (строка ru) в Configuration.xml.' }
         @{ Name = 'CompatibilityMode'; Kind = 'string'; Title = 'Режим совместимости'; Description = 'Properties CompatibilityMode. Пусто при Load — из PathTo1C.' }
-        @{ Name = 'DumpFormatVersion'; Kind = 'string'; Title = 'Версия формата XML'; Description = 'MetaDataObject/@version. Пусто — из релиза PathTo1C; иначе из штампов в файлах.' }
+        @{ Name = 'DumpFormatVersion'; Kind = 'string'; Title = 'Версия формата XML'; Description = 'MetaDataObject/@version для Normalize. Пусто — штампы файлов, затем умолчание. Релиз PathTo1C используется только экспериментальной конвертацией при загрузке.' }
+        @{ Name = 'ConvertDumpFormat'; Kind = 'switch'; Title = 'Конвертировать формат при загрузке (эксперимент)'; Description = 'Экспериментальная функция, по умолчанию выключена. Фрагмент грузится в своём формате, обход XML и convert не запускаются. Включено — привести выгрузку к формату платформы из PathTo1C.' }
         @{ Name = 'DependencyStubCascadeMaxRounds'; Kind = 'int'; Title = 'Раундов каскада заглушек'; Description = 'Сколько проходов EnsureDependencyStubs (1–20, по умолчанию 3).' }
         @{ Name = 'Format'; Kind = 'choice'; Title = 'Формат частичной загрузки'; Description = 'Hierarchical или Plain — только вместе с -Files / -ListFile.'; Choices = @('Hierarchical', 'Plain') }
         @{ Name = 'Mode'; Kind = 'choice'; Title = 'Режим синхронизации'; Description = 'Incremental — объекты из diff; FullTree — полная замена корней (расширение опционально).'; Choices = @('Incremental', 'FullTree') }

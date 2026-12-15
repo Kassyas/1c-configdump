@@ -273,6 +273,7 @@ if (-not (Test-ConfigDumpFormatVersionSupported -DumpFormatVersion $script:DumpF
 $script:MdTypeToFolder = @{
     'AccountingRegister'           = 'AccountingRegisters'
     'AccumulationRegister'         = 'AccumulationRegisters'
+    'Bot'                          = 'Bots'
     'BusinessProcess'              = 'BusinessProcesses'
     'CalculationRegister'          = 'CalculationRegisters'
     'Catalog'                      = 'Catalogs'
@@ -295,6 +296,7 @@ $script:MdTypeToFolder = @{
     'Enum'                         = 'Enums'
     'EventSubscription'            = 'EventSubscriptions'
     'ExchangePlan'                 = 'ExchangePlans'
+    'ExternalDataSource'           = 'ExternalDataSources'
     'FilterCriterion'              = 'FilterCriteria'
     'FunctionalOption'             = 'FunctionalOptions'
     'FunctionalOptionsParameter'   = 'FunctionalOptionsParameters'
@@ -308,10 +310,12 @@ $script:MdTypeToFolder = @{
     'Sequence'                     = 'Sequences'
     'SessionParameter'             = 'SessionParameters'
     'SettingsStorage'              = 'SettingsStorages'
+    'Style'                        = 'Styles'
     'StyleItem'                    = 'StyleItems'
     'Subsystem'                    = 'Subsystems'
     'Task'                         = 'Tasks'
     'WebService'                   = 'WebServices'
+    'WebSocketClient'              = 'WebSocketClients'
     'WSReference'                  = 'WSReferences'
     'XDTOPackage'                  = 'XDTOPackages'
 }
@@ -428,17 +432,29 @@ function Resolve-CfgRefPrefixToMdTag {
     return $null
 }
 
-# Порядок типов в ChildObjects (как в типовой выгрузке): Languages в начале, остальное — по каталогу
+# Порядок ChildObjects как в выгрузке платформы (golden 2.13–2.20; WebSocketClient с 2.20).
+# Один список и для пересборки по файлам, и для обычного Normalize: Load пишет Configuration.xml
+# этим путём, без -DependencyStubsOnly. Каталога нет в списке — индекс 1000 и тип уезжает в конец.
+$script:ConfigChildTagOrder = @(
+    'Language', 'Subsystem', 'StyleItem', 'Style', 'CommonPicture', 'SessionParameter', 'Role',
+    'CommonTemplate', 'FilterCriterion', 'CommonModule', 'CommonAttribute', 'ExchangePlan',
+    'XDTOPackage', 'WebService', 'HTTPService', 'WSReference', 'WebSocketClient',
+    'EventSubscription', 'ScheduledJob', 'SettingsStorage', 'FunctionalOption',
+    'FunctionalOptionsParameter', 'DefinedType', 'Bot', 'CommonCommand', 'CommandGroup',
+    'Constant', 'CommonForm', 'Catalog', 'Document', 'DocumentNumerator', 'Sequence',
+    'DocumentJournal', 'Enum', 'Report', 'DataProcessor', 'InformationRegister',
+    'AccumulationRegister', 'ChartOfCharacteristicTypes', 'ChartOfAccounts', 'AccountingRegister',
+    'ChartOfCalculationTypes', 'CalculationRegister', 'BusinessProcess', 'Task',
+    'ExternalDataSource', 'IntegrationService'
+)
 $script:FolderOrder = @(
-    'Languages', 'Subsystems', 'CommonPictures', 'StyleItems', 'CommonTemplates', 'Roles',
-    'CommonModules', 'SessionParameters', 'CommonForms', 'Constants', 'CommonAttributes',
-    'Catalogs', 'Documents', 'DocumentNumerators', 'DocumentJournals', 'Enums', 'Reports',
-    'DataProcessors', 'InformationRegisters', 'AccumulationRegisters', 'ChartsOfCharacteristicTypes',
-    'ChartsOfAccounts', 'AccountingRegisters', 'ChartsOfCalculationTypes', 'CalculationRegisters',
-    'BusinessProcesses', 'Tasks', 'ExchangePlans', 'EventSubscriptions', 'ScheduledJobs',
-    'SettingsStorages', 'FunctionalOptions', 'FunctionalOptionsParameters', 'HTTPServices',
-    'WebServices', 'WSReferences', 'IntegrationServices', 'XDTOPackages', 'DefinedTypes',
-    'CommonCommands', 'CommandGroups', 'CommonTemplates', 'FilterCriteria', 'Sequences'
+    foreach ($tag in $script:ConfigChildTagOrder) {
+        $folder = [string]$script:MdTypeToFolder[$tag]
+        if ([string]::IsNullOrWhiteSpace($folder)) {
+            throw "Нет каталога для типа ChildObjects: $tag"
+        }
+        $folder
+    }
 )
 
 function Get-FolderOrderIndex {
@@ -2517,23 +2533,20 @@ function Rebuild-ConfigurationChildObjectsFromDisk {
     $removed = @($currentKeys | Where-Object { -not $wantedKeys.Contains($_) })
     if ($added.Count -eq 0 -and $removed.Count -eq 0) { return 0 }
 
-    # Порядок типов как в типовой выгрузке (Language первым, подсистемы далее).
-    $order = @(
-        'Language', 'Subsystem', 'StyleItem', 'CommonPicture', 'CommonModule', 'CommonAttribute',
-        'SessionParameter', 'Role', 'CommonCommand', 'CommandGroup', 'CommonForm', 'CommonTemplate',
-        'FilterCriterion', 'Constant', 'DefinedType', 'FunctionalOption', 'FunctionalOptionsParameter',
-        'SettingsStorage', 'ExchangePlan', 'DocumentNumerator', 'Sequence', 'Catalog', 'Document',
-        'DocumentJournal', 'Enum', 'ChartOfAccounts', 'ChartOfCalculationTypes', 'ChartOfCharacteristicTypes',
-        'InformationRegister', 'AccumulationRegister', 'AccountingRegister', 'CalculationRegister',
-        'BusinessProcess', 'Task', 'Report', 'DataProcessor', 'HTTPService', 'WebService', 'WSReference',
-        'XDTOPackage', 'IntegrationService', 'EventSubscription', 'ScheduledJob'
-    )
+    $order = @($script:ConfigChildTagOrder)
     $orderIdx = @{}
     for ($i = 0; $i -lt $order.Count; $i++) { $orderIdx[$order[$i]] = $i }
-    $sorted = $wanted | Sort-Object `
-        @{ Expression = { if ($orderIdx.ContainsKey($_.Tag)) { $orderIdx[$_.Tag] } else { $order.Count } } }, `
-        @{ Expression = { $_.Tag } }, `
-        @{ Expression = { $_.Name } }
+    # Ordinal, как tuple-сортировка Python: культура ОС не должна расходиться с metadata_checks.py.
+    $sortKeys = New-Object 'System.Collections.Generic.List[string]'
+    $sortMap = @{}
+    foreach ($w in $wanted) {
+        $idx = if ($orderIdx.ContainsKey($w.Tag)) { $orderIdx[$w.Tag] } else { $order.Count }
+        $key = '{0:D4}|{1}|{2}' -f $idx, $w.Tag, $w.Name
+        [void]$sortKeys.Add($key)
+        $sortMap[$key] = $w
+    }
+    $sortKeys.Sort([System.StringComparer]::Ordinal)
+    $sorted = foreach ($key in $sortKeys) { $sortMap[$key] }
     $lines = foreach ($w in $sorted) {
         $tag = [System.Security.SecurityElement]::Escape($w.Tag)
         $nm = [System.Security.SecurityElement]::Escape($w.Name)
@@ -2547,11 +2560,23 @@ function Rebuild-ConfigurationChildObjectsFromDisk {
     return ($added.Count + $removed.Count)
 }
 
+function Test-SyntheticRegisterStubText {
+    param([Parameter(Mandatory)][string]$Text)
+    $dims = [regex]::Matches($Text, '(?s)<Dimension\s+uuid="[^"]*">.*?<Name>([^<]+)</Name>')
+    $ress = [regex]::Matches($Text, '(?s)<Resource\s+uuid="[^"]*">.*?<Name>([^<]+)</Name>')
+    if ($dims.Count -ne 1 -or $ress.Count -ne 1) { return $false }
+    $dim = $dims[0].Groups[1].Value.Trim()
+    $res = $ress[0].Groups[1].Value.Trim()
+    return (($dim -eq 'Ключ' -or $dim -eq 'Измерение') -and ($res -eq 'Значение' -or $res -eq 'Сумма'))
+}
+
 function Repair-SyntheticRegisterMetadataFromReference {
     param(
         [Parameter(Mandatory)][string]$DumpRootFull,
         [Parameter(Mandatory)][string]$ReferenceRootFull,
-        [string]$AdditionalReferenceRootFull = ''
+        [string]$AdditionalReferenceRootFull = '',
+        # Пусто — байты эталона как есть. Непусто — convert к этой версии (явный -DumpFormatVersion).
+        [string]$TargetDumpFormatVersion = ''
     )
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     $utf8Bom = New-Object System.Text.UTF8Encoding $true
@@ -2565,8 +2590,8 @@ function Repair-SyntheticRegisterMetadataFromReference {
     }
     if ([string]::IsNullOrWhiteSpace($refPrimary) -and [string]::IsNullOrWhiteSpace($refAdd)) { return }
     foreach ($pair in @(
-            @{ Tag = 'InformationRegister'; Folder = 'InformationRegisters'; Test = { param($t) $t -match '<Name>Значение</Name>' -and $t -match '<Name>Ключ</Name>' } }
-            @{ Tag = 'AccumulationRegister'; Folder = 'AccumulationRegisters'; Test = { param($t) $t -match '<Name>Сумма</Name>' -and $t -match '<Name>Измерение</Name>' } }
+            @{ Tag = 'InformationRegister'; Folder = 'InformationRegisters' }
+            @{ Tag = 'AccumulationRegister'; Folder = 'AccumulationRegisters' }
         )) {
         $dDir = [System.IO.Path]::Combine($DumpRootFull, $pair.Folder)
         if (-not (Test-Path -LiteralPath $dDir)) { continue }
@@ -2585,11 +2610,16 @@ function Repair-SyntheticRegisterMetadataFromReference {
                 $cur = [System.IO.File]::ReadAllText($fx.FullName, $utf8)
             }
             catch { continue }
-            if (-not (& $pair.Test $cur)) { continue }
+            if (-not (Test-SyntheticRegisterStubText -Text $cur)) { continue }
             try {
-                $raw = [System.IO.File]::ReadAllText($refXml, $utf8)
-                $fixed = Rewrite-StubGuidsInMetadataFragment -Fragment $raw -PreserveXrTypeAndValueIds
-                [System.IO.File]::WriteAllText($fx.FullName, $fixed, $utf8Bom)
+                if ([string]::IsNullOrWhiteSpace($TargetDumpFormatVersion)) {
+                    [System.IO.File]::Copy($refXml, $fx.FullName, $true)
+                }
+                else {
+                    $raw = [System.IO.File]::ReadAllText($refXml, $utf8)
+                    $fixed = Convert-ConfigDumpXmlToFormatVersion -XmlText $raw -DumpFormatVersion $TargetDumpFormatVersion
+                    [System.IO.File]::WriteAllText($fx.FullName, $fixed, $utf8Bom)
+                }
                 Write-Verbose "Заменена синтетическая заглушка регистра эталоном: $($pair.Tag) $($fx.BaseName)"
             }
             catch {
@@ -3389,7 +3419,13 @@ if ($EnsureDependencyStubs) {
         $repairRefAdditional = $resolvedMainCfgForStubs
     }
     if ($EnsureDependencyStubs -and -not [string]::IsNullOrWhiteSpace($repairRefPrimary)) {
-        Repair-SyntheticRegisterMetadataFromReference -DumpRootFull $DumpRootFull -ReferenceRootFull $repairRefPrimary -AdditionalReferenceRootFull $repairRefAdditional
+        # Версия только если её передали явно. Иначе Normalize сам вывел штамп для новых заглушек,
+        # а копия регистра из эталона должна остаться байт в байт.
+        $registerCopyFormat = ''
+        if ($PSBoundParameters.ContainsKey('DumpFormatVersion') -and -not [string]::IsNullOrWhiteSpace($script:DumpFormatVersion)) {
+            $registerCopyFormat = $script:DumpFormatVersion
+        }
+        Repair-SyntheticRegisterMetadataFromReference -DumpRootFull $DumpRootFull -ReferenceRootFull $repairRefPrimary -AdditionalReferenceRootFull $repairRefAdditional -TargetDumpFormatVersion $registerCopyFormat
     }
     $stubScanPy = Join-Path $PSScriptRoot 'stub_dependency_scan.py'
     if (-not (Test-Path -LiteralPath $stubScanPy)) {
