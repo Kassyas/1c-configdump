@@ -27,7 +27,29 @@ public static class ConfigDumpStreamPump {
 '@
 }
 
+function ConvertTo-ConfigDumpPowerShellSingleQuoted {
+    <#
+    .SYNOPSIS
+        Литерал PowerShell в одинарных кавычках. $ и пробелы не раскрываются.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string] $Text
+    )
+    return "'" + ($Text -replace "'", "''") + "'"
+}
+
 function New-ConfigDumpPowerShellFileArgumentList {
+    <#
+    .SYNOPSIS
+        Аргументы powershell.exe для команды UI.
+
+    .NOTES
+        Не -File: в Windows PowerShell 5.1 аргументы -File — строки, и
+        -Switch:$false не приводится к switch («Cannot convert value System.String»).
+        -Command разбирает $false уже внутри дочернего процесса.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -37,12 +59,9 @@ function New-ConfigDumpPowerShellFileArgumentList {
         [string[]] $SwitchNames = @(),
         [string[]] $AllowEmptyNames = @()
     )
-    $parts = New-Object System.Collections.Generic.List[string]
-    $null = $parts.Add('-NoProfile')
-    $null = $parts.Add('-ExecutionPolicy')
-    $null = $parts.Add('Bypass')
-    $null = $parts.Add('-File')
-    $null = $parts.Add($ScriptPath)
+    $call = New-Object System.Collections.Generic.List[string]
+    $null = $call.Add('&')
+    $null = $call.Add((ConvertTo-ConfigDumpPowerShellSingleQuoted -Text $ScriptPath))
 
     $switchSet = @{}
     foreach ($n in $SwitchNames) { $switchSet[$n] = $true }
@@ -53,12 +72,12 @@ function New-ConfigDumpPowerShellFileArgumentList {
         $val = $BoundParameters[$key]
         if ($switchSet.ContainsKey($key)) {
             if ($val -eq $true) {
-                $null = $parts.Add("-$key")
+                $null = $call.Add("-$key")
             }
             elseif ($val -eq $false) {
                 # Явный false с формы перекрывает true в user.settings.json.
-                # Одиночные кавычки: в аргументе остаётся литерал $false.
-                $null = $parts.Add("-$key" + ':$false')
+                # Доллар без кавычек: -Command подставляет булево $false, а не строку.
+                $null = $call.Add("-$key" + ':$false')
             }
             continue
         }
@@ -66,26 +85,35 @@ function New-ConfigDumpPowerShellFileArgumentList {
         if ($val -is [System.Array]) {
             $arr = @($val)
             if ($arr.Count -eq 0) { continue }
+            # -Command в 5.1 не принимает повтор одного параметра: нужен -Tag 'a','b'.
+            $literals = New-Object System.Collections.Generic.List[string]
             foreach ($item in $arr) {
                 $t = [string]$item
                 if ([string]::IsNullOrWhiteSpace($t)) { continue }
-                $null = $parts.Add("-$key")
-                $null = $parts.Add($t.Trim())
+                $null = $literals.Add((ConvertTo-ConfigDumpPowerShellSingleQuoted -Text $t.Trim()))
             }
+            if ($literals.Count -eq 0) { continue }
+            $null = $call.Add("-$key")
+            $null = $call.Add(($literals -join ','))
             continue
         }
         $text = [string]$val
-        # Пустые значения: пропускаем, кроме параметров с AllowEmpty.
-        # Пустая строка попадёт в командную строку как "" через ConvertTo-ConfigDumpProcessCommandLine.
         if ($text.Length -eq 0) {
             if (-not $allowEmptySet.ContainsKey($key)) { continue }
-            $null = $parts.Add("-$key")
-            $null = $parts.Add('')
+            $null = $call.Add("-$key")
+            $null = $call.Add((ConvertTo-ConfigDumpPowerShellSingleQuoted -Text ''))
             continue
         }
-        $null = $parts.Add("-$key")
-        $null = $parts.Add($text)
+        $null = $call.Add("-$key")
+        $null = $call.Add((ConvertTo-ConfigDumpPowerShellSingleQuoted -Text $text))
     }
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    $null = $parts.Add('-NoProfile')
+    $null = $parts.Add('-ExecutionPolicy')
+    $null = $parts.Add('Bypass')
+    $null = $parts.Add('-Command')
+    $null = $parts.Add(($call -join ' '))
     return @($parts.ToArray())
 }
 

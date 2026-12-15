@@ -84,5 +84,8 @@ jobs:
       - name: Fragment prod cases
         run: python scripts/tools/ci_fragment_prod_cases.py
 
+      - name: Launcher argument binding
+        run: pwsh -NoProfile -File scripts/tools/ci_launcher_args.ps1
+
       - name: XSD validate (schema + admissibility + document)
         run: python scripts/tools/validate_dump_against_xsd.py --mode all

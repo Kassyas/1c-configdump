@@ -510,9 +510,14 @@ def _test_convert_dump_format_defaults_off() -> None:
         "if ($names -notcontains 'ConvertDumpFormat') { throw 'settings UI missing ConvertDumpFormat' }\n"
         f". '{PROCESS_HOST_PS1}'\n"
         "$falseArgs = New-ConfigDumpPowerShellFileArgumentList -ScriptPath 'Load-ConfigurationFromFiles.ps1' -BoundParameters @{ ConvertDumpFormat = $false } -SwitchNames @('ConvertDumpFormat')\n"
-        "if ($falseArgs -notcontains '-ConvertDumpFormat:$false') { throw ('unchecked switch: ' + ($falseArgs -join ' ')) }\n"
+        "if ($falseArgs -contains '-File') { throw 'launcher still uses -File' }\n"
+        "if ($falseArgs -notcontains '-Command') { throw 'launcher must use -Command' }\n"
+        "$falseCmd = [string]($falseArgs | Select-Object -Last 1)\n"
+        "if ($falseCmd -notlike '*-ConvertDumpFormat:$false*') { throw ('unchecked switch: ' + $falseCmd) }\n"
         "$trueArgs = New-ConfigDumpPowerShellFileArgumentList -ScriptPath 'Load-ConfigurationFromFiles.ps1' -BoundParameters @{ ConvertDumpFormat = $true } -SwitchNames @('ConvertDumpFormat')\n"
-        "if ($trueArgs -notcontains '-ConvertDumpFormat') { throw 'checked switch missing' }\n"
+        "$trueCmd = [string]($trueArgs | Select-Object -Last 1)\n"
+        "if ($trueCmd -notmatch '(^| )-ConvertDumpFormat( |$)') { throw ('checked switch missing: ' + $trueCmd) }\n"
+        "if ($trueCmd -like '*-ConvertDumpFormat:$false*') { throw ('checked switch passed as false: ' + $trueCmd) }\n"
         "Write-Output 'ok'\n"
     )
     exe = _resolve_powershell()
