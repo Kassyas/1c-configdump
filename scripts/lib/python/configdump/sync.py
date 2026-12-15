@@ -1225,6 +1225,35 @@ def _ensure_configuration_xml(dump: Path) -> None:
     subprocess.run(cmd, check=True, env=env)
 
 
+def _rebuild_configuration_child_objects(dump: Path) -> int:
+    """Пересобирает ChildObjects в Configuration.xml строго по файлам на диске.
+
+    Полный Configuration.xml источника объявляет все объекты конфигурации (тысячи).
+    Фрагмент содержит только изменённые объекты и заглушки. Если оставить полный
+    ChildObjects, конфигуратор при /LoadConfigFromFiles требует файл для каждого
+    объявленного объекта («Файл объекта не существует»), а сборщик заглушек
+    синтезирует тысячи неполных объектов, на которых Load падает
+    («Неизвестный объект метаданных - InformationRegister.X.Dimension.Y»).
+
+    Возвращает число изменённых строк ChildObjects.
+    """
+    import sys
+
+    from .metadata_checks import rebuild_configuration_child_objects
+
+    changes = rebuild_configuration_child_objects(dump)
+    if changes:
+        print(
+            f"Configuration.xml ({dump.name}): ChildObjects пересобран по файлам на диске, "
+            f"изменено строк: {len(changes)}"
+        )
+        for row in changes[:20]:
+            print(" ", row)
+        if len(changes) > 20:
+            print(f"  … ещё {len(changes) - 20}")
+    return len(changes)
+
+
 def _pull_dynamic_list_main_tables_from_git(
     repo: Path,
     commit: str,
@@ -1454,6 +1483,10 @@ def pull_metadata_dependencies(
         if not dump.is_dir():
             continue
         _ensure_configuration_xml(dump)
+        # Ключевой шаг: ChildObjects корня — только по реально собранным файлам
+        # (изменённые объекты). Иначе заглушки добираются по полному списку
+        # Configuration.xml источника и фрагмент раздувается до всей конфигурации.
+        _rebuild_configuration_child_objects(dump)
 
     for cfg_root in CONFIG_ROOTS:
         dump = dest / cfg_root
@@ -1477,6 +1510,8 @@ def pull_metadata_dependencies(
         except subprocess.CalledProcessError as e:
             print(f"pull-deps: ошибка PowerShell при создании заглушек: {e}", file=sys.stderr)
             raise
+        # Заглушки добавлены — вернуть их в ChildObjects корня (только реальные файлы).
+        _rebuild_configuration_child_objects(dump)
 
     for r in range(max_rounds):
         paths = _pull_dependency_round(
@@ -1498,6 +1533,10 @@ def pull_metadata_dependencies(
         _archive_in_batches(
             repo, commit, paths, dest, batch_size, worktree=worktree
         )
+        for cfg_root in CONFIG_ROOTS:
+            dump = dest / cfg_root
+            if dump.is_dir():
+                _rebuild_configuration_child_objects(dump)
 
 
 def _full_tree_roots(repo: Path, commit: str) -> list[str]:
@@ -1635,6 +1674,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Не вести sync-manifest.json и не обновлять объекты manifest при пустом diff.",
     )
+    ap.add_argument(
+        "--no-clear",
+        action="store_true",
+        help=(
+            "Не очищать корни выгрузки перед сборкой фрагмента (по умолчанию очищаются: "
+            "иначе остаются заглушки и объекты прошлых прогонов, и Normalize в Load "
+            "раздувает ChildObjects по ним)."
+        ),
+    )
     args = ap.parse_args(argv)
 
     configure_roots(args.main_root, args.extension_root)
@@ -1738,30 +1786,40 @@ def main(argv: list[str] | None = None) -> int:
         print(hint)
         return 0
 
-    if manifest_only:
-        print(
-            "manifest refresh: корни выгрузки не очищаются (сохранены объекты pull-deps)."
-        )
-    else:
+    # Очистка корней выгрузки перед сборкой фрагмента — ВСЕГДА (если не --no-clear).
+    # Заглушки и объекты прошлых прогонов иначе остаются на диске: Normalize в Load
+    # собирает ChildObjects по всем файлам, включая их, и фрагмент раздувается до
+    # полной конфигурации (тысячи неполных заглушек → ошибки /LoadConfigFromFiles).
+    if not getattr(args, "no_clear", False):
+        if manifest_only:
+            print(
+                "manifest refresh: корни выгрузки очищаются перед сборкой "
+                "(объекты manifest будут скопированы заново)."
+            )
         _clear_dump_root_contents(dest)
-        if archive_paths:
-            if worktree:
-                print(
-                    f"Копирование {len(archive_paths)} префиксов (объекты целиком), источник: рабочая копия "
-                    "(изменения относительно HEAD, включая новые untracked-файлы):"
-                )
-            else:
-                print(
-                    f"Копирование {len(archive_paths)} префиксов (объекты целиком), коммит {commit}:"
-                )
-            for p in archive_paths:
-                print(" ", p)
+    else:
+        print(
+            "Очистка корней выгрузки пропущена (--no-clear): старые заглушки и объекты "
+            "прошлых прогонов остаются в DestRoot."
+        )
+    if archive_paths:
+        if worktree:
+            print(
+                f"Копирование {len(archive_paths)} префиксов (объекты целиком), источник: рабочая копия "
+                "(изменения относительно HEAD, включая новые untracked-файлы):"
+            )
+        else:
+            print(
+                f"Копирование {len(archive_paths)} префиксов (объекты целиком), коммит {commit}:"
+            )
+        for p in archive_paths:
+            print(" ", p)
 
     if archive_paths:
         _archive_in_batches(
             repo, commit, archive_paths, dest, args.batch_size, worktree=worktree
         )
-    if not manifest_only and subsystem_plan.has_work:
+    if subsystem_plan.has_work:
         write_subsystem_patches(
             repo, commit, changed, dest, worktree=worktree
         )

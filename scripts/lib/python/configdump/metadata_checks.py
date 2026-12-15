@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import html
 import re
 import shutil
 import sys
@@ -1001,6 +1002,163 @@ def _is_document_stub(text: str) -> bool:
     return empty_children and "<Attribute" not in text and "<TabularSection" not in text
 
 
+# Порядок типов в ChildObjects корня Configuration.xml (как в типовой выгрузке платформы).
+_CONFIG_CHILD_TAG_ORDER: tuple[str, ...] = (
+    "Language",
+    "Subsystem",
+    "StyleItem",
+    "CommonPicture",
+    "CommonModule",
+    "CommonAttribute",
+    "SessionParameter",
+    "Role",
+    "CommonCommand",
+    "CommandGroup",
+    "CommonForm",
+    "CommonTemplate",
+    "FilterCriterion",
+    "Constant",
+    "DefinedType",
+    "FunctionalOption",
+    "FunctionalOptionsParameter",
+    "SettingsStorage",
+    "ExchangePlan",
+    "DocumentNumerator",
+    "Sequence",
+    "Catalog",
+    "Document",
+    "DocumentJournal",
+    "Enum",
+    "ChartOfAccounts",
+    "ChartOfCalculationTypes",
+    "ChartOfCharacteristicTypes",
+    "InformationRegister",
+    "AccumulationRegister",
+    "AccountingRegister",
+    "CalculationRegister",
+    "BusinessProcess",
+    "Task",
+    "Report",
+    "DataProcessor",
+    "HTTPService",
+    "WebService",
+    "WSReference",
+    "XDTOPackage",
+    "IntegrationService",
+    "EventSubscription",
+    "ScheduledJob",
+)
+
+
+def _is_hierarchical_subsystem_xml(xml_path: Path, dump_root: Path) -> bool:
+    """Вложенная подсистема (Subsystems/<A>/Subsystems/<B>) — не элемент ChildObjects корня."""
+    try:
+        rel = xml_path.relative_to(dump_root / "Subsystems")
+    except ValueError:
+        return False
+    return len(rel.parts) > 1
+
+
+def collect_objects_present_on_disk(dump_root: Path) -> dict[str, list[str]]:
+    """Объекты метаданных, реально лежащие в каталоге выгрузки: {md_tag: [name, ...]}.
+
+    Источник — файлы `<Type>/<Name>.xml` в каталоге типа. Configuration.xml и
+    ConfigDumpInfo.xml не учитываются; вложенные подсистемы исключаются.
+    """
+    dump_root = dump_root.resolve()
+    out: dict[str, list[str]] = {}
+    for md_tag, folder in MD_TAG_TO_FOLDER.items():
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        names: list[str] = []
+        for xml_path in base.glob("*.xml"):
+            if not xml_path.is_file():
+                continue
+            if md_tag == "Subsystem" and _is_hierarchical_subsystem_xml(xml_path, dump_root):
+                continue
+            names.append(xml_path.stem)
+        if names:
+            out[md_tag] = sorted(names)
+    return out
+
+
+def rebuild_configuration_child_objects(
+    dump_root: Path,
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Пересобирает ChildObjects в Configuration.xml строго по файлам на диске.
+
+    Зачем. Полный Configuration.xml источника объявляет все объекты конфигурации
+    (тысячи). Инкрементальный фрагмент содержит только изменённые объекты и
+    заглушки. Если оставить полный ChildObjects, конфигуратор при
+    /LoadConfigFromFiles требует файл для каждого объявленного объекта
+    («Файл объекта не существует»), а сборщик заглушек вынужден синтезировать
+    тысячи неполных объектов, на которых Load падает («Неизвестный объект
+    метаданных - InformationRegister.X.Dimension.Y» и т.п.).
+
+    Поэтому ChildObjects корня строится из реально присутствующих файлов:
+    изменённые объекты + созданные заглушки. Properties/uuid/InternalInfo
+    существующего Configuration.xml сохраняются.
+
+    Возвращает список изменений вида "<tag>.<name> (+/-)".
+    """
+    dump_root = dump_root.resolve()
+    cfg = dump_root / "Configuration.xml"
+    if not cfg.is_file():
+        return []
+    try:
+        raw0 = cfg.read_bytes()
+        text = raw0.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return []
+
+    present = collect_objects_present_on_disk(dump_root)
+    wanted: set[tuple[str, str]] = {
+        (tag, name) for tag, names in present.items() for name in names
+    }
+    current = get_child_keys(dump_root)
+    current_pairs = set()
+    for key in current:
+        tag, _, name = key.partition(".")
+        if tag and name:
+            current_pairs.add((tag, name))
+
+    added = sorted(wanted - current_pairs)
+    removed = sorted(current_pairs - wanted)
+    changes = [f"{t}.{n} (+)" for t, n in added] + [f"{t}.{n} (-)" for t, n in removed]
+    if not changes:
+        return []
+
+    order_index = {tag: i for i, tag in enumerate(_CONFIG_CHILD_TAG_ORDER)}
+    sorted_pairs = sorted(
+        wanted, key=lambda p: (order_index.get(p[0], len(_CONFIG_CHILD_TAG_ORDER)), p[0], p[1])
+    )
+    lines = [
+        f"\t\t\t<{tag}>{html.escape(name, quote=False)}</{tag}>"
+        for tag, name in sorted_pairs
+    ]
+    new_body = "\n".join(lines)
+
+    # Заменяем содержимое ChildObjects корня Configuration (последний <ChildObjects> в файле).
+    matches = list(re.finditer(r"<ChildObjects\s*/>|<ChildObjects>(.*?)</ChildObjects>", text, re.DOTALL))
+    if not matches:
+        return []
+    hit = matches[-1]
+    if hit.group(0).endswith("/>"):
+        replacement = "<ChildObjects>\n" + new_body + "\n\t\t</ChildObjects>"
+    else:
+        replacement = "<ChildObjects>\n" + new_body + "\n\t\t</ChildObjects>"
+    new_text = text[: hit.start()] + replacement + text[hit.end():]
+    if new_text == text:
+        return []
+
+    if not dry_run:
+        _write_dump_xml_preserving_bom(cfg, new_text, raw0)
+    return changes
+
+
 def _document_text(dump_root: Path, name: str) -> str:
     path = dump_root / "Documents" / f"{name}.xml"
     if not path.is_file():
@@ -1148,23 +1306,22 @@ def _repair_business_process_task(
 
 def _repair_input_by_string_text(text: str) -> str:
     code_len = 0
-    m = _RX_CATALOG_CODE_LENGTH.search(text)
-    if m:
-        code_len = int(m.group(1))
+    m_code_len = _RX_CATALOG_CODE_LENGTH.search(text)
+    if m_code_len:
+        code_len = int(m_code_len.group(1))
     desc_len = 0
-    m = _RX_CATALOG_DESCRIPTION_LENGTH.search(text)
-    if m:
-        desc_len = int(m.group(1))
-    has_code_attr = bool(re.search(r'<xr:StandardAttribute name="Code"', text))
-    has_desc_attr = bool(re.search(r'<xr:StandardAttribute name="Description"', text))
-
+    m_desc_len = _RX_CATALOG_DESCRIPTION_LENGTH.search(text)
+    if m_desc_len:
+        desc_len = int(m_desc_len.group(1))
+    # В формате 2.20 стандартные реквизиты Code/Description не пишутся в XML
+    # (они неявные) — наличие проверяем по CodeLength/DescriptionLength.
     def _keep_field(match: re.Match[str]) -> str:
         field = match.group(1).strip()
         if field.endswith(".StandardAttribute.Code"):
-            if code_len <= 0 or not has_code_attr:
+            if code_len <= 0:
                 return ""
         if field.endswith(".StandardAttribute.Description"):
-            if desc_len <= 0 or not has_desc_attr:
+            if desc_len <= 0:
                 return ""
         attr_m = re.search(r"\.Attribute\.([А-Яа-яЁёA-Za-z0-9_]+)$", field)
         if attr_m and not re.search(rf"<Name>{re.escape(attr_m.group(1))}</Name>", text):
@@ -1816,6 +1973,20 @@ def _align_cht_predefined_with_plan_type(
             cht_text = raw_cht.decode("utf-8-sig")
         except (OSError, UnicodeDecodeError):
             continue
+        # Синтетическая заглушка ПВХ (только xs:string, без реального Type плана и
+        # без EmptyRef) ломает загрузку: «Тип предопределенного вида характеристики
+        # не соответствует типу плана вида характеристики (EmptyRef)». Если есть
+        # эталон — берём его XML целиком (реальный Type cfg:CatalogRef.* + EmptyRef).
+        if reference_root is not None and _is_synthetic_cht_stub(cht_text):
+            if _copy_object_xml_from_reference(
+                xml_path, reference_root, "ChartsOfCharacteristicTypes", xml_path.stem
+            ):
+                done.append(f"эталон:ChartsOfCharacteristicTypes/{xml_path.name}")
+                try:
+                    raw_cht = xml_path.read_bytes()
+                    cht_text = raw_cht.decode("utf-8-sig")
+                except (OSError, UnicodeDecodeError):
+                    continue
         new_cht = _ensure_xs_string_in_cht_plan_type(cht_text)
         if new_cht != cht_text:
             _write_dump_xml_preserving_bom(xml_path, new_cht, raw_cht)
@@ -1823,21 +1994,34 @@ def _align_cht_predefined_with_plan_type(
         type_block = _cht_predefined_type_block(new_cht)
         type_inner_m = re.search(r"(?s)<Type>(.*)</Type>", type_block)
         type_inner = type_inner_m.group(1).strip() if type_inner_m else _CHT_PREDEFINED_STRING_TYPE
-        if not pred.is_file() and reference_root is not None:
-            done.extend(
-                _copy_object_ext_bits_from_reference(
-                    dump_root,
-                    reference_root,
-                    "ChartsOfCharacteristicTypes",
-                    xml_path.stem,
-                    ("Ext/Predefined.xml",),
-                )
+        pred_from_reference = False
+        if reference_root is not None:
+            ref_pred = (
+                reference_root
+                / "ChartsOfCharacteristicTypes"
+                / xml_path.stem
+                / "Ext"
+                / "Predefined.xml"
             )
+            if ref_pred.is_file():
+                done.extend(
+                    _copy_object_ext_bits_from_reference(
+                        dump_root,
+                        reference_root,
+                        "ChartsOfCharacteristicTypes",
+                        xml_path.stem,
+                        ("Ext/Predefined.xml",),
+                    )
+                )
+                pred_from_reference = True
         if not pred.is_file():
             _write_minimal_cht_predefined(
                 pred, needed[xml_path.stem], type_inner, dump_root=dump_root
             )
             done.append(f"предопрПВХсозд:{pred.relative_to(dump_root).as_posix()}")
+            continue
+        if pred_from_reference:
+            # Эталонный Predefined уже согласован с эталонным Type плана — не сужаем.
             continue
         try:
             raw0 = pred.read_bytes()
@@ -1849,6 +2033,20 @@ def _align_cht_predefined_with_plan_type(
             _write_dump_xml_preserving_bom(pred, new_text, raw0)
             done.append(f"предопрПВХтип:{pred.relative_to(dump_root).as_posix()}")
     return done
+
+
+def _is_synthetic_cht_stub(cht_text: str) -> bool:
+    """Синтетическая заглушка ПВХ: Type только xs:string, без cfg:* и без EmptyRef."""
+    if "cfg:" in cht_text:
+        return False
+    if "EmptyRef" in cht_text:
+        return False
+    return bool(
+        re.search(
+            r"<Type>\s*<v8:Type>xs:string</v8:Type>\s*<v8:StringQualifiers>",
+            cht_text,
+        )
+    )
 
 
 def _strip_unavailable_ext_dimension_types(dump_root: Path) -> list[str]:
@@ -3369,8 +3567,69 @@ def apply_fragment_designer_load_fixes(
     done.extend(_strip_unavailable_ext_dimension_types(dump_root))
     done.extend(_ensure_referenced_command_groups(dump_root, ref))
     done.extend(_strip_unavailable_command_interface(dump_root))
+    done.extend(_repair_role_rights_for_fragment(dump_root))
     group_ref = _first_command_group_ref(dump_root, ref)
     done.extend(_fill_empty_command_groups(dump_root, group_ref))
+    return done
+
+
+def _fragment_configuration_name(dump_root: Path) -> str:
+    cfg = dump_root / "Configuration.xml"
+    if not cfg.is_file():
+        return ""
+    try:
+        text = cfg.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    m = re.search(r"<Name>([^<]+)</Name>", text)
+    return m.group(1).strip() if m else ""
+
+
+def _repair_role_rights_for_fragment(dump_root: Path) -> list[str]:
+    """
+    Rights.xml ролей ссылается на Configuration.<имя исходной КФ> и на объекты,
+    которых нет во фрагменте. Конфигуратор падает
+    «Неизвестный объект метаданных - Configuration.<имя>» / «Report.<имя>».
+    Приводим имя конфигурации к имени фрагмента и удаляем права отсутствующих объектов.
+    """
+    done: list[str] = []
+    roles_dir = dump_root / "Roles"
+    if not roles_dir.is_dir():
+        return done
+    frag_name = _fragment_configuration_name(dump_root)
+    present = _present_metadata_keys(dump_root)
+    for rights_path in roles_dir.rglob("Rights.xml"):
+        try:
+            raw0 = rights_path.read_bytes()
+            text = raw0.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text = text
+        if frag_name:
+            new_text = re.sub(
+                r"<name>Configuration\.[^<]+</name>",
+                f"<name>Configuration.{frag_name}</name>",
+                new_text,
+            )
+
+        def _drop_object(match: re.Match[str]) -> str:
+            block = match.group(0)
+            nm = re.search(r"<name>([^<]+)</name>", block)
+            if not nm:
+                return block
+            ref = nm.group(1).strip()
+            if ref.startswith("Configuration."):
+                return block
+            if "." not in ref:
+                return block
+            if ref in present:
+                return block
+            return ""
+
+        new_text = re.sub(r"(?s)<object>.*?</object>", _drop_object, new_text)
+        if new_text != text:
+            _write_dump_xml_preserving_bom(rights_path, new_text, raw0)
+            done.append(f"права:{rights_path.relative_to(dump_root).as_posix()}")
     return done
 
 
@@ -3485,9 +3744,59 @@ def repair_incomplete_fragment_metadata(
 
     group_ref = _first_command_group_ref(dump_root, ref)
     done.extend(_fill_empty_command_groups(dump_root, group_ref))
+    done.extend(repair_synthetic_register_stubs_from_reference(dump_root, ref))
     done.extend(repair_designer_fragment_blockers(dump_root, ref))
     done.extend(apply_fragment_designer_load_fixes(dump_root, ref))
 
+    return done
+
+
+def _is_synthetic_register_stub(text: str) -> bool:
+    """Синтетическая заглушка регистра: одно измерение «Ключ»/«Измерение» и один ресурс."""
+    if "<Dimension" not in text:
+        return False
+    dim_names = re.findall(
+        r"(?s)<Dimension\s+uuid=\"[^\"]*\">.*?<Name>([^<]+)</Name>", text
+    )
+    res_names = re.findall(
+        r"(?s)<Resource\s+uuid=\"[^\"]*\">.*?<Name>([^<]+)</Name>", text
+    )
+    if len(dim_names) != 1 or len(res_names) != 1:
+        return False
+    return dim_names[0].strip() in {"Ключ", "Измерение"} and res_names[0].strip() in {
+        "Значение",
+        "Сумма",
+    }
+
+
+def repair_synthetic_register_stubs_from_reference(
+    dump_root: Path,
+    reference_root: Path | None = None,
+) -> list[str]:
+    """
+    Заменяет синтетические заглушки регистров (одно измерение «Ключ»/«Измерение»)
+    эталонными XML: задачи ссылаются на измерения регистра
+    (AddressingDimension>InformationRegister.X.Dimension.Y) — при заглушке
+    конфигуратор падает «Неизвестный объект метаданных».
+    """
+    dump_root = dump_root.resolve()
+    if reference_root is None:
+        return []
+    ref = reference_root.resolve()
+    done: list[str] = []
+    for folder in ("InformationRegisters", "AccumulationRegisters"):
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for xml_path in list(base.glob("*.xml")):
+            try:
+                text = xml_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            if not _is_synthetic_register_stub(text):
+                continue
+            if _copy_object_xml_from_reference(xml_path, ref, folder, xml_path.stem):
+                done.append(f"эталон:{folder}/{xml_path.name}")
     return done
 
 # Реквизит формы (DynamicList) → MainTable в Ext/Form.xml
@@ -5360,6 +5669,20 @@ def main() -> int:
         help="Каталог форм (обычно выгрузка расширения) для поиска MainTable.",
     )
 
+    p_cfg = sub.add_parser(
+        "rebuild-configuration-child-objects",
+        help=(
+            "Пересобрать ChildObjects в Configuration.xml строго по файлам на диске "
+            "(изменённые объекты + заглушки). Properties/uuid/InternalInfo сохраняются."
+        ),
+    )
+    p_cfg.add_argument("--dump-root", required=True)
+    p_cfg.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Только показать изменения, файл не перезаписывать.",
+    )
+
     args = parser.parse_args()
     dump_root = Path(args.dump_root).resolve()
     if not dump_root.exists():
@@ -5432,6 +5755,18 @@ def main() -> int:
         for row in rows:
             print(row)
         print(f"Готово. Исправлено неполных заглушек: {len(rows)}")
+        return 0
+
+    if args.cmd == "rebuild-configuration-child-objects":
+        changes = rebuild_configuration_child_objects(
+            dump_root, dry_run=bool(getattr(args, "dry_run", False))
+        )
+        for row in changes:
+            print(row)
+        suffix = " (dry-run)" if getattr(args, "dry_run", False) else ""
+        print(
+            f"Готово. ChildObjects: добавлено/удалено строк: {len(changes)}{suffix}"
+        )
         return 0
 
     if args.cmd == "pull-dynamic-list-main-tables":

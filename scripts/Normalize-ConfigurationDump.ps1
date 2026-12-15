@@ -2457,6 +2457,96 @@ if (-not (Test-Path -LiteralPath $script:SyntheticStubsModule)) {
 }
 . $script:SyntheticStubsModule
 
+# Пересобирает ChildObjects корня Configuration.xml строго по файлам на диске.
+# Полный Configuration.xml источника объявляет все объекты конфигурации (тысячи);
+# фрагмент содержит только изменённые объекты и заглушки. Если оставить полный
+# ChildObjects, конфигуратор при /LoadConfigFromFiles требует файл для каждого
+# объявленного объекта («Файл объекта не существует»), а сборщик заглушек
+# синтезирует тысячи неполных объектов, на которых Load падает
+# («Неизвестный объект метаданных - <Тип>.<Имя>.Dimension.<…>»).
+# Properties/uuid/InternalInfo существующего Configuration.xml сохраняются.
+# Возвращает число изменённых строк ChildObjects (0 — файл не менялся).
+function Rebuild-ConfigurationChildObjectsFromDisk {
+    param([Parameter(Mandatory)][string]$DumpRootFull)
+    $cfgPath = [System.IO.Path]::Combine($DumpRootFull, 'Configuration.xml')
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { return 0 }
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $utf8Bom = [System.Text.UTF8Encoding]::new($true)
+    try {
+        $raw = [System.IO.File]::ReadAllBytes($cfgPath)
+        $text = $utf8.GetString($raw)
+        if ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) {
+            $text = $utf8.GetString($raw, 3, $raw.Length - 3)
+        }
+    }
+    catch { return 0 }
+
+    # Объекты, реально лежащие на диске: <Folder>/<Name>.xml; вложенные подсистемы исключены.
+    $wanted = [System.Collections.Generic.List[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($mdTag in @($script:MdTypeToFolder.Keys)) {
+        $folder = $script:MdTypeToFolder[$mdTag]
+        $base = [System.IO.Path]::Combine($DumpRootFull, $folder)
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+        foreach ($fx in @(Get-ChildItem -LiteralPath $base -Filter '*.xml' -File -ErrorAction SilentlyContinue)) {
+            if ($mdTag -eq 'Subsystem') {
+                $rel = $fx.FullName.Substring($base.Length).TrimStart('\', '/')
+                if ($rel.Contains('\') -or $rel.Contains('/')) { continue }
+            }
+            $key = "$mdTag.$($fx.BaseName)"
+            if ($seen.Add($key)) {
+                $wanted.Add([pscustomobject]@{ Tag = $mdTag; Name = $fx.BaseName; Key = $key }) | Out-Null
+            }
+        }
+    }
+    $wantedKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($w in $wanted) { [void]$wantedKeys.Add($w.Key) }
+
+    # Текущие ключи из ChildObjects корня (Configuration.xml).
+    $currentKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rxChild = [regex]'(?s)<ChildObjects\s*/>|<ChildObjects>(.*?)</ChildObjects>'
+    $matches = $rxChild.Matches($text)
+    if ($matches.Count -eq 0) { return 0 }
+    $hit = $matches[$matches.Count - 1]
+    if ($hit.Groups[1].Success) {
+        foreach ($m in [regex]::Matches($hit.Groups[1].Value, '<([A-Za-z][A-Za-z0-9]*)>([^<]+)</\1>')) {
+            [void]$currentKeys.Add("$($m.Groups[1].Value).$($m.Groups[2].Value)")
+        }
+    }
+    $added = @($wantedKeys | Where-Object { -not $currentKeys.Contains($_) })
+    $removed = @($currentKeys | Where-Object { -not $wantedKeys.Contains($_) })
+    if ($added.Count -eq 0 -and $removed.Count -eq 0) { return 0 }
+
+    # Порядок типов как в типовой выгрузке (Language первым, подсистемы далее).
+    $order = @(
+        'Language', 'Subsystem', 'StyleItem', 'CommonPicture', 'CommonModule', 'CommonAttribute',
+        'SessionParameter', 'Role', 'CommonCommand', 'CommandGroup', 'CommonForm', 'CommonTemplate',
+        'FilterCriterion', 'Constant', 'DefinedType', 'FunctionalOption', 'FunctionalOptionsParameter',
+        'SettingsStorage', 'ExchangePlan', 'DocumentNumerator', 'Sequence', 'Catalog', 'Document',
+        'DocumentJournal', 'Enum', 'ChartOfAccounts', 'ChartOfCalculationTypes', 'ChartOfCharacteristicTypes',
+        'InformationRegister', 'AccumulationRegister', 'AccountingRegister', 'CalculationRegister',
+        'BusinessProcess', 'Task', 'Report', 'DataProcessor', 'HTTPService', 'WebService', 'WSReference',
+        'XDTOPackage', 'IntegrationService', 'EventSubscription', 'ScheduledJob'
+    )
+    $orderIdx = @{}
+    for ($i = 0; $i -lt $order.Count; $i++) { $orderIdx[$order[$i]] = $i }
+    $sorted = $wanted | Sort-Object `
+        @{ Expression = { if ($orderIdx.ContainsKey($_.Tag)) { $orderIdx[$_.Tag] } else { $order.Count } } }, `
+        @{ Expression = { $_.Tag } }, `
+        @{ Expression = { $_.Name } }
+    $lines = foreach ($w in $sorted) {
+        $tag = [System.Security.SecurityElement]::Escape($w.Tag)
+        $nm = [System.Security.SecurityElement]::Escape($w.Name)
+        "`t`t`t<$tag>$nm</$tag>"
+    }
+    $body = ($lines -join "`r`n")
+    $replacement = "<ChildObjects>`r`n$body`r`n`t`t</ChildObjects>"
+    $newText = $text.Substring(0, $hit.Index) + $replacement + $text.Substring($hit.Index + $hit.Length)
+    if ($newText -ceq $text) { return 0 }
+    [System.IO.File]::WriteAllText($cfgPath, $newText, $utf8Bom)
+    return ($added.Count + $removed.Count)
+}
+
 function Repair-SyntheticRegisterMetadataFromReference {
     param(
         [Parameter(Mandatory)][string]$DumpRootFull,
@@ -3384,7 +3474,15 @@ if ($EnsureDependencyStubs) {
     }
     if ($DependencyStubsOnly) {
         Invoke-RepairExtensionAdoptedTypesIfApplicable -DumpRootFull $DumpRootFull -MainConfigurationReferenceRootParam $MainConfigurationReferenceRoot -AsConfigurationExtension:$AsConfigurationExtension -SkipRepairExtensionAdoptedTypesFromMain:$SkipRepairExtensionAdoptedTypesFromMain
-        Write-Host "DependencyStubsOnly: синтетические заглушки обновлены; перенос и Configuration.xml не выполнялись." -ForegroundColor Cyan
+        # ChildObjects корня — только по реально присутствующим файлам (изменённые + заглушки).
+        # Без этого полный Configuration.xml источника оставляет в ChildObjects тысячи
+        # объектов без файлов: конфигуратор падает «Файл объекта не существует», а Load
+        # затем ругается «Неизвестный объект метаданных - <Тип>.<Имя>.Dimension.<…>».
+        $cfgRebuilt = Rebuild-ConfigurationChildObjectsFromDisk -DumpRootFull $DumpRootFull
+        if ($cfgRebuilt -gt 0) {
+            Write-Host "DependencyStubsOnly: ChildObjects в Configuration.xml пересобран по файлам на диске, изменено строк: $cfgRebuilt." -ForegroundColor DarkCyan
+        }
+        Write-Host "DependencyStubsOnly: синтетические заглушки обновлены; перенос не выполнялся." -ForegroundColor Cyan
         return
     }
 }

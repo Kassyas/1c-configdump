@@ -68,6 +68,44 @@ function Get-GeneratedTypePair {
 "@
 }
 
+# Блоки <Dimension>/<Resource>/<Attribute> из эталонного XML регистра (с новыми GUID).
+# Заглушка регистра с одним «Ключ»/«Значение» ломает ссылки задач на измерения
+# (AddressingDimension>InformationRegister.X.Dimension.Y — «Неизвестный объект
+# метаданных»). При наличии эталона берём полный состав измерений/ресурсов.
+function Get-ReferenceRegisterChildObjectsXml {
+    param(
+        [Parameter(Mandatory)][string]$MdTag,
+        [Parameter(Mandatory)][string]$ObjName,
+        [string]$ReferenceConfigurationRoot = '',
+        [string]$MainConfigurationReferenceRoot = ''
+    )
+    if (-not $script:MdTypeToFolder.ContainsKey($MdTag)) { return '' }
+    $folder = $script:MdTypeToFolder[$MdTag]
+    foreach ($rootRaw in @($ReferenceConfigurationRoot, $MainConfigurationReferenceRoot)) {
+        if ([string]::IsNullOrWhiteSpace($rootRaw)) { continue }
+        $root = [System.IO.Path]::GetFullPath($rootRaw.Trim())
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        $fp = [System.IO.Path]::Combine($root, $folder, "$ObjName.xml")
+        if (-not (Test-Path -LiteralPath $fp)) { continue }
+        try {
+            $raw = [System.IO.File]::ReadAllText($fp, [System.Text.UTF8Encoding]::new($false))
+        }
+        catch {
+            continue
+        }
+        $blocks = [System.Collections.Generic.List[string]]::new()
+        foreach ($tag in @('Resource', 'Dimension', 'Attribute')) {
+            foreach ($m in [regex]::Matches($raw, "(?s)<$tag\s+uuid=`"[^`"]*`"[^>]*>.*?</$tag>")) {
+                $blocks.Add($m.Value) | Out-Null
+            }
+        }
+        if ($blocks.Count -eq 0) { continue }
+        $joined = ($blocks -join "`r`n")
+        return (Rewrite-StubGuidsInMetadataFragment -Fragment $joined)
+    }
+    return ''
+}
+
 function Get-SyntheticMetadataBodyXml {
     param(
         [Parameter(Mandatory)][string]$MdTag,
@@ -1072,6 +1110,53 @@ $std
                     }
                 }
             }
+            $refChildren = Get-ReferenceRegisterChildObjectsXml -MdTag 'InformationRegister' -ObjName $ObjName -ReferenceConfigurationRoot $ReferenceConfigurationRoot -MainConfigurationReferenceRoot $MainConfigurationReferenceRoot
+            if (-not [string]::IsNullOrWhiteSpace($refChildren)) {
+                $fmtIR = if ($script:DumpFormatVersion) { [string]$script:DumpFormatVersion } else { Get-ConfigDumpDefaultDumpFormatVersion }
+                $stdIR = (Get-XrStandardAttributeCommon 'Active'), (Get-XrStandardAttributeCommon 'LineNumber'), (Get-XrStandardAttributeCommon 'Recorder'), (Get-XrStandardAttributeCommon 'Period' 'ShowError') -join "`n"
+                return @"
+$hdr
+	<InformationRegister uuid="$($g[14])">
+		<InternalInfo>
+$ii
+		</InternalInfo>
+		<Properties>
+			<Name>$e</Name>
+$syn
+			<Comment/>
+			<UseStandardCommands>false</UseStandardCommands>
+			<EditType>InDialog</EditType>
+			<DefaultRecordForm/>
+			<DefaultListForm/>
+			<AuxiliaryRecordForm/>
+			<AuxiliaryListForm/>
+			<StandardAttributes>
+$stdIR
+			</StandardAttributes>
+			<InformationRegisterPeriodicity>$irPeriodicity</InformationRegisterPeriodicity>
+			<WriteMode>$irWriteMode</WriteMode>
+			<MainFilterOnPeriod>false</MainFilterOnPeriod>
+			<IncludeHelpInContents>false</IncludeHelpInContents>
+			<DataLockControlMode>Managed</DataLockControlMode>
+			<FullTextSearch>DontUse</FullTextSearch>
+			<EnableTotalsSliceFirst>false</EnableTotalsSliceFirst>
+			<EnableTotalsSliceLast>false</EnableTotalsSliceLast>
+			<RecordPresentation/>
+			<ExtendedRecordPresentation/>
+			<ListPresentation/>
+			<ExtendedListPresentation/>
+			<Explanation/>
+			<DataHistory>DontUse</DataHistory>
+			<UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite>
+			<ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>
+		</Properties>
+		<ChildObjects>
+$refChildren
+		</ChildObjects>
+	</InformationRegister>
+</MetaDataObject>
+"@
+            }
             $cats = @('Record', 'Manager', 'Selection', 'List', 'RecordSet', 'RecordKey', 'RecordManager')
             $ii = ''
             $ix = 0
@@ -1224,6 +1309,48 @@ $dim
 "@
         }
         'AccumulationRegister' {
+            $refChildren = Get-ReferenceRegisterChildObjectsXml -MdTag 'AccumulationRegister' -ObjName $ObjName -ReferenceConfigurationRoot $ReferenceConfigurationRoot -MainConfigurationReferenceRoot $MainConfigurationReferenceRoot
+            if (-not [string]::IsNullOrWhiteSpace($refChildren)) {
+                $catsAcc = @('Record', 'Manager', 'Selection', 'List', 'RecordSet', 'RecordKey')
+                $iiAcc = ''
+                $ixAcc = 0
+                foreach ($c in $catsAcc) {
+                    $iiAcc += Get-GeneratedTypePair "AccumulationRegister$c.$e" $c $g[$ixAcc] $g[$ixAcc + 1]
+                    $ixAcc += 2
+                }
+                $stdAcc = (Get-XrStandardAttributeCommon 'RecordType'), (Get-XrStandardAttributeCommon 'Active'), (Get-XrStandardAttributeCommon 'LineNumber'), (Get-XrStandardAttributeCommon 'Recorder'), (Get-XrStandardAttributeCommon 'Period' 'ShowError') -join "`n"
+                return @"
+$hdr
+	<AccumulationRegister uuid="$($g[12])">
+		<InternalInfo>
+$iiAcc
+		</InternalInfo>
+		<Properties>
+			<Name>$e</Name>
+$syn
+			<Comment/>
+			<UseStandardCommands>false</UseStandardCommands>
+			<DefaultListForm/>
+			<AuxiliaryListForm/>
+			<RegisterType>Balance</RegisterType>
+			<IncludeHelpInContents>false</IncludeHelpInContents>
+			<StandardAttributes>
+$stdAcc
+			</StandardAttributes>
+			<DataLockControlMode>Automatic</DataLockControlMode>
+			<FullTextSearch>DontUse</FullTextSearch>
+			<EnableTotalsSplitting>false</EnableTotalsSplitting>
+			<ListPresentation/>
+			<ExtendedListPresentation/>
+			<Explanation/>
+		</Properties>
+		<ChildObjects>
+$refChildren
+		</ChildObjects>
+	</AccumulationRegister>
+</MetaDataObject>
+"@
+            }
             $cats = @('Record', 'Manager', 'Selection', 'List', 'RecordSet', 'RecordKey')
             $ii = ''
             $ix = 0

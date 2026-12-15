@@ -588,6 +588,26 @@ function Resolve-ReferenceConfigurationRootForDump {
         $script:AutoExtensionDirFull -and
         ($DumpRootFull -eq $script:AutoExtensionDirFull)
     )
+    # Корни-кандидаты: сначала каталог инструмента (scripts\..), затем RepoRoot из
+    # user.settings.json — когда toolkit лежит отдельно от репозитория выгрузки.
+    $repoRoots = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($repoRoot)) { [void]$repoRoots.Add($repoRoot) }
+    try {
+        $settingsRepoRoot = ''
+        $settingsPath = Get-ConfigDumpUiSettingsPath
+        if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
+            $settings = Read-ConfigDumpSettings
+            if ($settings.Contains('RepoRoot') -and -not [string]::IsNullOrWhiteSpace([string]$settings['RepoRoot'])) {
+                $settingsRepoRoot = [string]$settings['RepoRoot']
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($settingsRepoRoot)) {
+            $sr = [System.IO.Path]::GetFullPath($settingsRepoRoot.Trim())
+            if ($repoRoots -notcontains $sr) { [void]$repoRoots.Add($sr) }
+        }
+    }
+    catch {
+    }
     if ($isAutoExt) {
         # Эталон расширения в git: сначала фактический leaf (ExtensionSourceDir / MyExt),
         # затем ExtensionRootName — если leaf и имя в настройках разошлись.
@@ -596,10 +616,12 @@ function Resolve-ReferenceConfigurationRootForDump {
         if (-not [string]::IsNullOrWhiteSpace($extName) -and $extName -ne $leaf) {
             [void]$candidates.Add($extName)
         }
-        foreach ($subDir in $candidates) {
-            $cand = [System.IO.Path]::Combine($repoRoot, $subDir)
-            if (Test-Path -LiteralPath $cand) {
-                return [System.IO.Path]::GetFullPath($cand)
+        foreach ($root in $repoRoots) {
+            foreach ($subDir in $candidates) {
+                $cand = [System.IO.Path]::Combine($root, $subDir)
+                if (Test-Path -LiteralPath $cand) {
+                    return [System.IO.Path]::GetFullPath($cand)
+                }
             }
         }
         return ''
@@ -611,9 +633,11 @@ function Resolve-ReferenceConfigurationRootForDump {
         $subDir = $mainName
     }
     if ([string]::IsNullOrWhiteSpace($subDir)) { return '' }
-    $cand = [System.IO.Path]::Combine($repoRoot, $subDir)
-    if (Test-Path -LiteralPath $cand) {
-        return [System.IO.Path]::GetFullPath($cand)
+    foreach ($root in $repoRoots) {
+        $cand = [System.IO.Path]::Combine($root, $subDir)
+        if (Test-Path -LiteralPath $cand) {
+            return [System.IO.Path]::GetFullPath($cand)
+        }
     }
     return ''
 }

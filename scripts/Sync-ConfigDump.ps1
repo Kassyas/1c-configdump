@@ -64,6 +64,8 @@ param(
 
     [switch] $NoSyncManifest,
 
+    [switch] $NoClear,
+
     [Parameter(Mandatory = $false)]
     [string] $Python = 'python'
 )

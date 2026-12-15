@@ -59,6 +59,8 @@ function Invoke-SyncConfigDump {
 
         [switch] $NoSyncManifest,
 
+        [switch] $NoClear,
+
         [Parameter(Mandatory = $false)]
         [string] $Python = 'python'
     )
@@ -137,6 +139,9 @@ function Invoke-SyncConfigDump {
     }
     if ($NoSyncManifest) {
         $argList += '--no-sync-manifest'
+    }
+    if ($NoClear) {
+        $argList += '--no-clear'
     }
 
     $modeHuman = if ($Mode -eq 'FullTree') { 'полное дерево' } else { 'инкрементно' }
