@@ -407,7 +407,12 @@ def _write_dump_xml_preserving_bom(xml_path: Path, text: str, raw0: bytes) -> No
 
 def _child_bundle_file_exists(obj_dir: Path, kind: str, name: str) -> bool:
     sub = "Forms" if kind == "Form" else "Templates"
-    return (obj_dir / sub / f"{name}.xml").is_file()
+    # Формат 2.20: форма/макет хранится как <Sub>/<Имя>/Ext/Form.xml (Template.xml),
+    # а <Sub>/<Имя>.xml — только описание объекта. Наличие Ext-файла тоже признак.
+    if (obj_dir / sub / f"{name}.xml").is_file():
+        return True
+    ext_file = "Form.xml" if kind == "Form" else "Template.xml"
+    return (obj_dir / sub / name / "Ext" / ext_file).is_file()
 
 
 def strip_missing_form_and_template_child_objects(dump_root: Path) -> list[str]:
@@ -570,7 +575,8 @@ def _metadata_form_file_exists(dump_root: Path, value: str) -> bool:
     folder = MD_TAG_TO_FOLDER.get(m.group(1))
     if not folder:
         return False
-    return (dump_root / folder / m.group(2) / "Forms" / f"{m.group(3)}.xml").is_file()
+    obj_dir = dump_root / folder / m.group(2)
+    return _child_bundle_file_exists(obj_dir, "Form", m.group(3))
 
 
 def _strip_journal_columns(text: str) -> str:
