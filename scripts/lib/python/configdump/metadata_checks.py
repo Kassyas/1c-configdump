@@ -353,6 +353,11 @@ def child_objects_warnings(dump_root: Path) -> list[str]:
             if not forms_dir.exists():
                 continue
             forms_in_files = {p.stem for p in forms_dir.glob("*.xml")}
+            forms_in_files.update(
+                p.name
+                for p in forms_dir.iterdir()
+                if p.is_dir() and (p / "Ext" / "Form.xml").is_file()
+            )
             forms_in_child = set()
             try:
                 tree = ET.parse(obj_xml)
@@ -407,8 +412,8 @@ def _write_dump_xml_preserving_bom(xml_path: Path, text: str, raw0: bytes) -> No
 
 def _child_bundle_file_exists(obj_dir: Path, kind: str, name: str) -> bool:
     sub = "Forms" if kind == "Form" else "Templates"
-    # Формат 2.20: форма/макет хранится как <Sub>/<Имя>/Ext/Form.xml (Template.xml),
-    # а <Sub>/<Имя>.xml — только описание объекта. Наличие Ext-файла тоже признак.
+    # Формат 2.20: форма и макет лежат как <Sub>/<Имя>/Ext/Form.xml (Template.xml).
+    # <Sub>/<Имя>.xml есть в других форматах; достаточно любого из двух файлов.
     if (obj_dir / sub / f"{name}.xml").is_file():
         return True
     ext_file = "Form.xml" if kind == "Form" else "Template.xml"
@@ -418,7 +423,7 @@ def _child_bundle_file_exists(obj_dir: Path, kind: str, name: str) -> bool:
 def strip_missing_form_and_template_child_objects(dump_root: Path) -> list[str]:
     """
     Удаляет <Form>/<Template> из ChildObjects и очищает Default*Form / DefaultTemplate,
-    если соответствующего файла в Forms/ или Templates/ нет.
+    если нет ни Forms/<Имя>.xml, ни Forms/<Имя>/Ext/Form.xml (для макета — Template.xml).
     Иначе конфигуратор падает с «Файл объекта не существует».
     """
     dump_root = dump_root.resolve()

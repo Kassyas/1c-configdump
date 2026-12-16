@@ -41,6 +41,8 @@ from configdump.metadata_checks import (  # noqa: E402
     _repair_input_by_string_text,
     _repair_role_rights_for_fragment,
     rebuild_configuration_child_objects,
+    strip_dangling_form_ref_elements,
+    strip_missing_form_and_template_child_objects,
     repair_synthetic_register_stubs_from_reference,
 )
 from configdump.sync import (  # noqa: E402
@@ -499,6 +501,48 @@ def _resolve_powershell() -> str:
     raise AssertionError("нужен pwsh или powershell.exe для проверки настройки по умолчанию")
 
 
+def _test_nested_form_is_kept() -> None:
+    """В 2.20 форма — это Forms/<Имя>/Ext/Form.xml. Ссылку <Form> и DefaultForm вырезать нельзя."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp)
+        _write(
+            dump / "DataProcessors" / "Обработка.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+	<DataProcessor uuid="22222222-2222-2222-2222-222222222222">
+		<Properties>
+			<Name>Обработка</Name>
+			<DefaultForm>DataProcessor.Обработка.Form.Форма</DefaultForm>
+		</Properties>
+		<ChildObjects>
+			<Form>Форма</Form>
+			<Form>НетФайла</Form>
+		</ChildObjects>
+	</DataProcessor>
+</MetaDataObject>
+""",
+        )
+        _write(
+            dump / "DataProcessors" / "Обработка" / "Forms" / "Форма" / "Ext" / "Form.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Form version="2.20"/>',
+        )
+        rows = strip_missing_form_and_template_child_objects(dump)
+        flat = dump / "DataProcessors" / "Обработка" / "Forms" / "Форма.xml"
+        if flat.exists():
+            raise AssertionError("плоский Forms/Форма.xml для 2.20 дописывать не нужно")
+        text = (dump / "DataProcessors" / "Обработка.xml").read_text(encoding="utf-8")
+        if "<Form>Форма</Form>" not in text:
+            raise AssertionError(f"вложенная форма вырезана: {rows}\n{text}")
+        if "<Form>НетФайла</Form>" in text:
+            raise AssertionError("форма без файлов должна быть вырезана")
+        if "<DefaultForm>DataProcessor.Обработка.Form.Форма</DefaultForm>" not in text:
+            raise AssertionError(text)
+        dangling = strip_dangling_form_ref_elements(dump)
+        text = (dump / "DataProcessors" / "Обработка.xml").read_text(encoding="utf-8")
+        if "<DefaultForm/>" in text or "DefaultForm" not in text:
+            raise AssertionError(f"DefaultForm снят: {dangling}\n{text}")
+
+
 def _test_convert_dump_format_defaults_off() -> None:
     script = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -545,6 +589,7 @@ def main() -> None:
     _test_business_process_without_task_is_kept()
     _test_reference_copy_skips_convert_without_target()
     _test_type_order_shared_with_powershell()
+    _test_nested_form_is_kept()
     _test_convert_dump_format_defaults_off()
     print("ci_fragment_prod_cases: PASS")
 
