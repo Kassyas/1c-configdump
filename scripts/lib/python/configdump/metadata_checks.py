@@ -561,6 +561,64 @@ MD_TAG_TO_FOLDER: dict[str, str] = {
 
 FOLDER_TO_MD_TAG: dict[str, str] = {folder: tag for tag, folder in MD_TAG_TO_FOLDER.items()}
 
+
+def missing_declared_object_files(dump_root: Path) -> list[str]:
+    """Файл описания формы или макета, который конфигуратор откроет, но его нет.
+
+    По <Form>/<Template> платформа открывает Forms/<Имя>.xml или Templates/<Имя>.xml.
+    Если каталог Forms/<Имя> (Templates/<Имя>) уже есть, а этого файла нет, заглушки его
+    не создают и /LoadConfigFromFiles падает с «Файл объекта не существует».
+    Нет ни файла, ни каталога — ссылку снимет strip-missing-child-files.
+    Файл описания без Ext/Form.xml или Ext/Template.xml сам по себе нормален:
+    макет бывает Template.txt, Template.bin, а у части форм каталога нет.
+    """
+    dump_root = dump_root.resolve()
+    problems: list[str] = []
+    for folder in sorted(set(MD_TAG_TO_FOLDER.values())):
+        base = dump_root / folder
+        if not base.is_dir():
+            continue
+        for obj_xml in sorted(base.glob("*.xml")):
+            try:
+                text = obj_xml.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                problems.append(
+                    f"Не удалось прочитать XML: {obj_xml.relative_to(dump_root).as_posix()}"
+                )
+                continue
+            if "<Form>" not in text and "<Template>" not in text:
+                continue
+            obj_dir = base / obj_xml.stem
+            rel_obj = obj_xml.relative_to(dump_root).as_posix()
+            for match in _RX_SIMPLE_FORM_OR_TEMPLATE_CHILD.finditer(text):
+                kind = match.group(1)
+                name = match.group(2).strip()
+                if kind == "Template":
+                    prefix = text[: match.start()]
+                    if prefix.rfind("<URLTemplate") > prefix.rfind("<ChildObjects"):
+                        continue
+                if not name or not _RX_MD_IDENTIFIER.match(name):
+                    continue
+                sub = "Forms" if kind == "Form" else "Templates"
+                descriptor = obj_dir / sub / f"{name}.xml"
+                bundle = obj_dir / sub / name
+                if descriptor.is_file() or not bundle.is_dir():
+                    continue
+                ext_name = "Form.xml" if kind == "Form" else "Template.xml"
+                layout = bundle / "Ext" / ext_name
+                present = (
+                    layout.relative_to(dump_root).as_posix()
+                    if layout.is_file()
+                    else bundle.relative_to(dump_root).as_posix()
+                )
+                problems.append(
+                    "Файл объекта не существует: "
+                    f"{descriptor.relative_to(dump_root).as_posix()} — "
+                    f"в {rel_obj} указан <{kind}>{name}</{kind}>, "
+                    f"каталог есть ({present}), файла описания нет"
+                )
+    return problems
+
 _RX_METADATA_FORM_REF = re.compile(
     r"^("
     + "|".join(sorted(MD_TAG_TO_FOLDER, key=len, reverse=True))
@@ -5800,6 +5858,12 @@ def main() -> int:
     p_child = sub.add_parser("check-child-objects", help="Check ChildObjects against form files.")
     p_child.add_argument("--dump-root", required=True)
 
+    p_files = sub.add_parser(
+        "check-object-files",
+        help="Fail if a declared form/template is missing the file the configurator opens.",
+    )
+    p_files.add_argument("--dump-root", required=True)
+
     p_strip = sub.add_parser(
         "strip-missing-child-files",
         help="Remove Form/Template ChildObjects (and Default*Form) when the file is absent.",
@@ -5917,6 +5981,18 @@ def main() -> int:
         warns = child_objects_warnings(dump_root)
         for w in warns:
             print(w)
+        return 0
+
+    if args.cmd == "check-object-files":
+        gaps = missing_declared_object_files(dump_root)
+        if gaps:
+            print(
+                "Проверка файлов объектов: конфигуратор откроет файл, которого нет. "
+                "Заглушки его не создают.\n"
+            )
+            print("\n".join(gaps))
+            return 1
+        print("Проверка файлов объектов: файлы форм и макетов на месте.")
         return 0
 
     if args.cmd == "strip-missing-child-files":

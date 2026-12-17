@@ -141,6 +141,55 @@ function ConvertTo-ConfigDumpProcessCommandLine {
     return ($quoted -join ' ')
 }
 
+function Start-ConfigDumpQuotedProcess {
+    <#
+    .SYNOPSIS
+        Запуск с командной строкой как есть. Start-Process -ArgumentList в PS 5.1
+        повторно кавычит строку и режет пути по пробелу (код 2 у Python и конфигуратора).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $FilePath,
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [object[]] $ArgumentList,
+        [string] $RedirectStandardOutput = '',
+        [string] $RedirectStandardError = '',
+        [switch] $NoNewWindow
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = ConvertTo-ConfigDumpProcessCommandLine -ArgumentList $ArgumentList
+    $psi.UseShellExecute = $false
+    if ($NoNewWindow) {
+        $psi.CreateNoWindow = $true
+    }
+    $redirectOut = -not [string]::IsNullOrWhiteSpace($RedirectStandardOutput)
+    $redirectErr = -not [string]::IsNullOrWhiteSpace($RedirectStandardError)
+    if ($redirectOut) { $psi.RedirectStandardOutput = $true }
+    if ($redirectErr) { $psi.RedirectStandardError = $true }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) {
+        throw "Не удалось запустить процесс: $FilePath"
+    }
+    $outThread = $null
+    $errThread = $null
+    if ($redirectOut) {
+        $outThread = [ConfigDumpStreamPump]::Start($proc.StandardOutput.BaseStream, $RedirectStandardOutput)
+    }
+    if ($redirectErr) {
+        $errThread = [ConfigDumpStreamPump]::Start($proc.StandardError.BaseStream, $RedirectStandardError)
+    }
+    $proc.WaitForExit()
+    if ($outThread) { [void]$outThread.Join(15000) }
+    if ($errThread) { [void]$errThread.Join(15000) }
+    $proc.Refresh()
+    return $proc
+}
+
 function New-ConfigDumpRedirectedProcess {
     [CmdletBinding()]
     param(

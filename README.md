@@ -279,6 +279,8 @@ python .\sync_configdump.py --mode incremental --source working-tree `
 
 Пакетный DESIGNER: `/LoadConfigFromFiles` → `/DumpCfg` (`.cf`). Если найдено расширение — то же с `-Extension` и `.cfe`.
 
+**Перед загрузкой из каталога** (`-SourceDir`, в том числе частичной): `check-object-files`. Если в объекте указаны форма или макет, каталог `Forms/<Имя>` или `Templates/<Имя>` уже есть, а файла описания (`Forms/<Имя>.xml`, `Templates/<Имя>.xml`) нет, загрузка останавливается до заглушек.
+
 **Перед полной загрузкой из `-SourceDir`** (не для `-Files`/`-ListFile`/`-ArchivePath`):
 
 1. подсчёт пропусков (`check-dependencies`);

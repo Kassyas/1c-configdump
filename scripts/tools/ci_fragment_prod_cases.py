@@ -41,6 +41,7 @@ from configdump.metadata_checks import (  # noqa: E402
     _repair_input_by_string_text,
     _repair_role_rights_for_fragment,
     rebuild_configuration_child_objects,
+    missing_declared_object_files,
     strip_dangling_form_ref_elements,
     strip_missing_form_and_template_child_objects,
     repair_synthetic_register_stubs_from_reference,
@@ -543,6 +544,63 @@ def _test_nested_form_is_kept() -> None:
             raise AssertionError(f"DefaultForm снят: {dangling}\n{text}")
 
 
+def _test_object_file_preflight_stops_before_stubs() -> None:
+    """Макет без Forms/<Имя>.xml конфигуратор не откроет. Это видно до заглушек."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp)
+        _write(
+            dump / "Catalogs" / "Справочник.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+	<Catalog uuid="33333333-3333-3333-3333-333333333333">
+		<ChildObjects>
+			<Form>ФормаЭлемента</Form>
+			<Form>НетФайла</Form>
+			<Template>Макет</Template>
+		</ChildObjects>
+	</Catalog>
+</MetaDataObject>
+""",
+        )
+        _write(
+            dump / "Catalogs" / "Справочник" / "Forms" / "ФормаЭлемента" / "Ext" / "Form.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Form version="2.20"/>',
+        )
+        _write(
+            dump / "Catalogs" / "Справочник" / "Templates" / "Макет.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><MetaDataObject version="2.20"><TemplateType>TextDocument</TemplateType></MetaDataObject>',
+        )
+        _write(
+            dump / "Catalogs" / "Справочник" / "Templates" / "ТолькоКаталог" / "Ext" / "Template.txt",
+            "text",
+        )
+        text_xml = (dump / "Catalogs" / "Справочник.xml").read_text(encoding="utf-8")
+        text_xml = text_xml.replace(
+            "<Template>Макет</Template>",
+            "<Template>Макет</Template>\n\t\t\t<Template>ТолькоКаталог</Template>",
+        )
+        (dump / "Catalogs" / "Справочник.xml").write_text(text_xml, encoding="utf-8")
+        gaps = missing_declared_object_files(dump)
+        text = "\n".join(gaps)
+        if "Catalogs/Справочник/Forms/ФормаЭлемента.xml" not in text:
+            raise AssertionError(text)
+        if "Catalogs/Справочник/Templates/ТолькоКаталог.xml" not in text:
+            raise AssertionError(text)
+        if "Макет" in text or "НетФайла" in text:
+            raise AssertionError(f"описание без макета и пустая ссылка не ошибка: {text}")
+        _write(
+            dump / "Catalogs" / "Справочник" / "Forms" / "ФормаЭлемента.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><MetaDataObject version="2.20"/>',
+        )
+        _write(
+            dump / "Catalogs" / "Справочник" / "Templates" / "ТолькоКаталог.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><MetaDataObject version="2.20"/>',
+        )
+        gaps = missing_declared_object_files(dump)
+        if gaps:
+            raise AssertionError("\n".join(gaps))
+
+
 def _test_convert_dump_format_defaults_off() -> None:
     script = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -590,6 +648,7 @@ def main() -> None:
     _test_reference_copy_skips_convert_without_target()
     _test_type_order_shared_with_powershell()
     _test_nested_form_is_kept()
+    _test_object_file_preflight_stops_before_stubs()
     _test_convert_dump_format_defaults_off()
     print("ci_fragment_prod_cases: PASS")
 

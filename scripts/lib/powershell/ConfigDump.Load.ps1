@@ -425,9 +425,8 @@ function Invoke-DesignerProcessWithTiming {
         [Parameter(Mandatory)][string]$TimingLabel
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    # PS 5.1: массив ArgumentList плохо экранирует пути с пробелами — одна строка командной строки.
-    $cmdLine = ConvertTo-ConfigDumpProcessCommandLine -ArgumentList $ArgumentList
-    $p = Start-Process -FilePath $FilePath -ArgumentList $cmdLine -Wait -PassThru
+    # PS 5.1 Start-Process заново кавычит ArgumentList и режет путь по пробелу.
+    $p = Start-ConfigDumpQuotedProcess -FilePath $FilePath -ArgumentList $ArgumentList
     $sw.Stop()
     $ms = [int]$sw.Elapsed.TotalMilliseconds
     $sec = [math]::Round($sw.Elapsed.TotalSeconds, 2)
@@ -733,14 +732,9 @@ function Invoke-PythonMetadataChecks {
         if (-not [string]::IsNullOrWhiteSpace($TimingLabel)) {
             $swPy = [System.Diagnostics.Stopwatch]::StartNew()
         }
-        # PS 5.1: массив в -ArgumentList не кавычит аргументы с пробелами.
+        # PS 5.1 Start-Process режет путь с пробелом (Program Files, каталог выгрузки) — код 2 без текста.
         $pyArgList = @($tool) + @($Arguments)
-        $pyCmdLine = ConvertTo-ConfigDumpProcessCommandLine -ArgumentList $pyArgList
-        $proc = Start-Process -FilePath $script:ResolvedPythonPath `
-            -ArgumentList $pyCmdLine `
-            -Wait -PassThru -NoNewWindow `
-            -RedirectStandardOutput $tmpOut `
-            -RedirectStandardError $tmpErr
+        $proc = Start-ConfigDumpQuotedProcess -FilePath $script:ResolvedPythonPath -ArgumentList $pyArgList -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr -NoNewWindow
         $code = $proc.ExitCode
 
         $utf8 = [System.Text.Encoding]::UTF8
@@ -792,11 +786,15 @@ function Invoke-PythonMetadataChecks {
 
 Что сделать: выложить полный каталог выгрузки (Sync -Mode FullTree), либо -EnsureDependenciesIfMissing, либо при загрузке в ИБ с уже полной метаданной базой — -SkipDependencyChecks.
 "@
-            throw "Проверка зависимостей выгрузки не пройдена (код $code).$details$hint"
+            $depMsg = "Проверка зависимостей выгрузки не пройдена (код $code).$details$hint"
+            Write-LogHost $depMsg -ForegroundColor Red
+            throw $depMsg
         }
 
         if (($code -eq 2) -or ($joinedOut -match 'Каталог не найден')) {
-            throw "Ошибка проверки метаданных (код ${code}).$details"
+            $metaMsg = "Ошибка проверки метаданных (код ${code}).$details"
+            Write-LogHost $metaMsg -ForegroundColor Red
+            throw $metaMsg
         }
 
         Write-LogHost ("Скрипт metadata_checks.py завершился с кодом {0}.{1}" -f $code, $details) -ForegroundColor Red
@@ -1322,6 +1320,22 @@ if ($hasDir -and -not $partial) {
             $norm = Join-Path -Path $script:ScriptsRoot -ChildPath "Normalize-ConfigurationDump.ps1"
             Write-LogHost "В каталоге расширения отсутствует Configuration.xml. Запуск автоматической генерации: $norm" -ForegroundColor Yellow
             Invoke-NormalizeDumpToLog -ScriptPath $norm -DumpRoot $autoExtensionDirFull -AsConfigurationExtension -TimingLabel 'автогенерация Configuration.xml: расширение'
+        }
+    }
+}
+
+if ($hasDir) {
+    Write-LogHost "Проверка файлов объектов (до заглушек и загрузки)…" -ForegroundColor Cyan
+    $preMain = Invoke-PythonMetadataChecks -Arguments @('check-object-files', '--dump-root', $SourceDirFull) -CaptureOutput -TimingLabel 'check-object-files: основная выгрузка'
+    foreach ($line in @($preMain.Output)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        Write-LogHost $line -ForegroundColor Green
+    }
+    if ($null -ne $autoExtensionDirFull) {
+        $preExt = Invoke-PythonMetadataChecks -Arguments @('check-object-files', '--dump-root', $autoExtensionDirFull) -CaptureOutput -TimingLabel 'check-object-files: расширение'
+        foreach ($line in @($preExt.Output)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            Write-LogHost $line -ForegroundColor Green
         }
     }
 }

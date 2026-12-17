@@ -224,5 +224,38 @@ finally {
 if ($failed) {
     exit 1
 }
+function Test-QuotedProcessKeepsSpaces {
+    $root = Join-Path $env:TEMP ("configdump quote {0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    try {
+        $scriptPath = Join-Path $root 'echo args.py'
+        $resultPath = Join-Path $root 'result.txt'
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($scriptPath, "import sys`nfrom pathlib import Path`nPath(sys.argv[2]).write_text(sys.argv[1], encoding='utf-8')`n", $utf8)
+        $py = $null
+        $candidate = Join-Path $env:LocalAppData 'Python\pythoncore-3.14-64\python.exe'
+        if (Test-Path -LiteralPath $candidate) { $py = $candidate }
+        if (-not $py) {
+            foreach ($name in @('python', 'python3')) {
+                $cmd = Get-Command $name -ErrorAction SilentlyContinue
+                if (-not $cmd) { continue }
+                if ($cmd.Source -like '*WindowsApps*') { continue }
+                $py = $cmd.Source
+                break
+            }
+        }
+        if (-not $py) { throw 'python not found for space quoting test' }
+        $payload = 'C:\Program Files\dump root'
+        $proc = Start-ConfigDumpQuotedProcess -FilePath $py -ArgumentList @($scriptPath, $payload, $resultPath) -NoNewWindow
+        if ($proc.ExitCode -ne 0) { throw "quoted process exit $($proc.ExitCode)" }
+        $got = [System.IO.File]::ReadAllText($resultPath).Trim()
+        if ($got -ne $payload) { throw "path with spaces was split: [$got]" }
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-QuotedProcessKeepsSpaces
 Write-Output 'ci_launcher_args: PASS'
 exit 0
